@@ -112,52 +112,6 @@ When it's done you'll have:
 - `build/gcc/shaders/`: the compiled shaders
 - `build/gcc/gsreplay.exe`: a dev tool that replays graphics captures, not needed to play
 
-## Step 5: play
-
-Still in the repo root:
-
-```powershell
-.\build\gcc\ac5.exe --data generated --disc "C:\path\to\Ace Combat 5 - The Unsung War (USA) (En,Ja).iso" --watchdog 0
-```
-
-- `--data` is the folder that has `ps2_image.bin` in it, so `generated`.
-- `--disc` takes the ISO or a folder with the extracted disc.
-- `--watchdog 0` switches the watchdog off. Normally the runtime gives up if the game hasn't delivered a frame in 10 seconds. That's useful when something's hung during debugging, not so much when you're playing.
-
-The window stays black for about 20 seconds before the first picture. That's normal, give it a moment. The log goes to stderr. In PowerShell 7 you can save it by sticking `2> ac5_log.txt` on the end. The older Windows PowerShell 5.1 mangles stderr when you redirect it like that, so if that's what you have, run the same command from `cmd` instead. `--verbose` makes it log a lot more (and it really is a lot).
-
-If you start `ac5.exe` from anywhere other than that terminal (double-clicking it in Explorer, say), Windows won't be able to find the SDL3 and pthread DLLs. Copy `SDL3.dll` and `libwinpthread-1.dll` from `C:\msys64\ucrt64\bin` into `build\gcc`, next to `ac5.exe`, and it'll start from anywhere. `vulkan-1.dll` already comes with your graphics driver. Keep in mind it still needs `--data` and `--disc`, so a shortcut with those arguments filled in is the easiest way to launch it outside a terminal.
-
-Where your stuff goes:
-
-- Saves are written to `saves/card0.ps2` inside the working directory using standard Sony PS2 / PCSX2 8 MB memory card format (with full Hamming ECC), compatible bidirectionally with PCSX2 and MyMC++. You can drop an existing PCSX2 `Mcd001.ps2` directly into `saves/`, and legacy `card0.ps2mc` saves are automatically migrated on first boot while preserving the original file. Set `PS2_SAVE_DIR` to use a custom save directory.
-- Settings are saved to `ac5_settings.ini` next to `ac5.exe`.
-- Compiled graphics pipelines are cached in `ac5_pipelines.cache` and `ac5_pipelines.keys` next to `ac5.exe`, so a state that was compiled once doesn't cause a stutter the next time it shows up. Deleting them is harmless, they just get rebuilt.
-
-### Controls
-
-Controllers go through SDL, so anything SDL recognizes as a gamepad should just work. Buttons map by position: the bottom face button is Cross, right is Circle, left is Square, top is Triangle. Bumpers are L1/R1, triggers are L2/R2, clicking the sticks gives L3/R3, and Back and Start are Select and Start.
-
-Keyboard defaults:
-
-| PS2 | Keyboard |
-| --- | --- |
-| D-pad | Arrow keys |
-| Cross, Circle, Square, Triangle | X, S, Z, A |
-| L1, R1 | Q, E |
-| L2, R2 | 1, 3 |
-| Left stick | Numpad 8, 4, 2, 6 (W also works for up) |
-| Start, Select | Enter, Right Shift |
-
-You can rebind all of it in the settings menu.
-
-Other keys:
-
-- **F4** opens and closes the settings menu
-- **F11** or **Alt+Enter** toggles fullscreen
-- **Esc** quits, or closes the settings menu if it's open
-- **F6 / F7 / F9 / F10** are debugging hotkeys (captures and traces), you can ignore them
-
 ## Optional: recompile the VU1 microprograms as well
 
 The PS2's VU1 runs small vector programs that the game uploads to it while it's running. They aren't in the executable as code, so `ps2recomp` never sees them. The ones the native renderer has replaced never run at all, and by default the runtime interprets the rest. You can record the ones the game really uses and compile those to C too, which is faster for whatever the native renderer doesn't cover yet.
@@ -215,7 +169,7 @@ You don't need to. Everything in `config/` is already generated and committed, s
 - **CMake says `Cannot find source file: .../generated/ps2_func_table.c`.** You haven't done step 3 yet, or the output went somewhere other than `generated`.
 - **CMake can't find Vulkan, `sdl3` or `glslc`.** Either the PATH line from step 2 didn't run in that window, the MSYS2 packages or the Vulkan SDK aren't installed, or the terminal was already open when you installed the SDK.
 - **CMake warns that the compiler has no musttail attribute.** Your GCC is too old, you need 15 or newer.
-- **ac5.exe won't start and complains about a missing DLL.** See the DLL note in step 5.
+- **ac5.exe won't start and complains about a missing DLL.** Copy `SDL3.dll`, `libwinpthread-1.dll`, and `libiconv-2.dll` from your MSYS2 `bin` folder next to `ac5.exe`.
 - **The log says `vk: cannot open shader`.** The `shaders` folder isn't next to `ac5.exe` anymore. Put it back, or set `PS2_SHADER_DIR` to wherever the `.spv` files are.
 - **The game quits by itself with `==== WATCHDOG: the guest delivered no field for 10 seconds`.** You left out `--watchdog 0`.
 

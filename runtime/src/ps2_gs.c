@@ -93,9 +93,11 @@ static u64 gs_validation_seq = 1;
 static u32 gs_page_owner[GS_VRAM_PAGES];
 static u16 gs_page_owner_bw[GS_VRAM_PAGES];
 static u8  gs_page_owner_psm[GS_VRAM_PAGES];
+static u8  gs_page_owner_sub[GS_VRAM_PAGES];
 static u32 gs_dirty_owner;
 static u16 gs_dirty_owner_bw;
 static u8  gs_dirty_owner_psm;
+static u8  gs_dirty_owner_sub;
 
 #define GS_SHADOW_MAX 1024
 static struct {
@@ -116,7 +118,7 @@ static void gs_shadow_save(u32 p) {
     u32 old = gs_page_owner[p];
     u16 obw = gs_page_owner_bw[p];
     u32 i;
-    if (!old || old == gs_dirty_owner) return;
+    if (!old || old == gs_dirty_owner || gs_page_owner_sub[p]) return;
     for (i = gs_shadow_head[p]; i; i = gs_shadow[i - 1u].next)
         if (gs_shadow[i - 1u].owner == old) {
             memcpy(gs_shadow[i - 1u].data, gs_vram + (size_t)p * GS_PAGE_BYTES,
@@ -165,6 +167,7 @@ static void gs_mark_dirty(u32 lo, u32 hi) {
         gs_page_owner[p] = gs_dirty_owner;
         gs_page_owner_bw[p] = gs_dirty_owner_bw;
         gs_page_owner_psm[p] = gs_dirty_owner_psm;
+        gs_page_owner_sub[p] = gs_dirty_owner_sub;
     }
 }
 
@@ -188,7 +191,8 @@ static int gs_shadow_off(void);
 
 static u32 gs_content_epoch(u32 tbp, u32 tbw, u32 lo, u32 hi) {
     u32 p, plo, phi, m = 0, own = 0;
-    if (gs_shadow_off()) return gs_range_epoch(lo, hi);
+    if (gs_shadow_off() || hi <= lo || (hi - lo) < GS_PAGE_BYTES)
+        return gs_range_epoch(lo, hi);
     if (hi > (u32)GS_VRAM_SIZE) hi = (u32)GS_VRAM_SIZE;
     if (lo >= hi) return 0;
     plo = lo / GS_PAGE_BYTES;
@@ -202,14 +206,15 @@ static u32 gs_content_epoch(u32 tbp, u32 tbw, u32 lo, u32 hi) {
         u32 e = gs_page_epoch[p];
         if (!gs_owner_is_self(gs_page_owner[p], gs_page_owner_bw[p],
                               tbp, tbw, hi)) {
-            u32 i;
+            u32 i, best = 0;
             for (i = gs_shadow_head[p]; i; i = gs_shadow[i - 1u].next)
                 if (gs_owner_is_self(gs_shadow[i - 1u].owner,
                                      gs_shadow[i - 1u].owner_bw,
                                      tbp, tbw, hi)) {
-                    e = gs_shadow[i - 1u].epoch;
-                    break;
+                    if (!best || gs_shadow[i - 1u].epoch > gs_shadow[best - 1u].epoch)
+                        best = i;
                 }
+            if (best) e = gs_shadow[best - 1u].epoch;
         }
         if (e > m) m = e;
     }
@@ -235,7 +240,7 @@ static int gs_shadow_off(void) {
 
 static int gs_shadow_build(u32 tbp, u32 tbw, u32 lo, u32 hi) {
     u32 p, plo, phi, own = 0, redir = 0;
-    if (gs_shadow_off()) return 0;
+    if (gs_shadow_off() || hi <= lo || (hi - lo) < GS_PAGE_BYTES) return 0;
     if (hi > (u32)GS_VRAM_SIZE) hi = (u32)GS_VRAM_SIZE;
     if (lo >= hi) return 0;
     plo = lo / GS_PAGE_BYTES;
@@ -249,21 +254,24 @@ static int gs_shadow_build(u32 tbp, u32 tbw, u32 lo, u32 hi) {
         const u8 *s = gs_vram;
         if (!gs_owner_is_self(gs_page_owner[p], gs_page_owner_bw[p],
                               tbp, tbw, hi)) {
-            u32 i;
+            u32 i, best = 0;
             for (i = gs_shadow_head[p]; i; i = gs_shadow[i - 1u].next)
                 if (gs_owner_is_self(gs_shadow[i - 1u].owner,
                                      gs_shadow[i - 1u].owner_bw,
                                      tbp, tbw, hi)) {
-                    s = gs_shadow[i - 1u].data - (size_t)p * GS_PAGE_BYTES;
-                    redir++;
-                    if (ps2_diag_armed) {
-                        if (memcmp(gs_shadow[i - 1u].data,
-                                   gs_vram + (size_t)p * GS_PAGE_BYTES,
-                                   GS_PAGE_BYTES) != 0) gs_shadow_differ++;
-                        else gs_shadow_same++;
-                    }
-                    break;
+                    if (!best || gs_shadow[i - 1u].epoch > gs_shadow[best - 1u].epoch)
+                        best = i;
                 }
+            if (best) {
+                s = gs_shadow[best - 1u].data - (size_t)p * GS_PAGE_BYTES;
+                redir++;
+                if (ps2_diag_armed) {
+                    if (memcmp(gs_shadow[best - 1u].data,
+                               gs_vram + (size_t)p * GS_PAGE_BYTES,
+                               GS_PAGE_BYTES) != 0) gs_shadow_differ++;
+                    else gs_shadow_same++;
+                }
+            }
         }
         gs_pagebase[p] = s;
     }
@@ -516,6 +524,36 @@ static u32 gs_page_span(const gs_geom *g, u32 bufw, u32 x1, u32 y1) {
     u32 ppr = bufw / g->pw;
     if (!ppr) ppr = 1;
     return (y1 / g->ph) * ppr + (x1 / g->pw) + 1u;
+}
+
+static void gs_rect_vram_range(const gs_geom *g, u32 base, u32 bufw,
+                               u32 x, u32 y, u32 w, u32 h,
+                               u32 *lo_out, u32 *hi_out) {
+    u32 ppr, first, last;
+    if (!w || !h) { *lo_out = base; *hi_out = base; return; }
+    if (!bufw) bufw = g->pw;
+    ppr = bufw / g->pw;
+    if (!ppr) ppr = 1;
+    first = (y / g->ph) * ppr + (x / g->pw);
+    last  = gs_page_span(g, bufw, x + w - 1u, y + h - 1u) - 1u;
+    if (last < first) last = first;
+    if (last == first) {
+        u32 min_b = 0xFFFFFFFFu, max_b = 0u, bx, by;
+        for (by = y & ~g->bhmask; by < y + h; by += g->bh) {
+            for (bx = x & ~g->bwmask; bx < x + w; bx += g->bw) {
+                u32 b = (u32)(vram_bit_g(g, base, ppr, bx, by) >> 3);
+                if (b < min_b) min_b = b;
+                if (b > max_b) max_b = b;
+            }
+        }
+        if (min_b != 0xFFFFFFFFu) {
+            *lo_out = min_b;
+            *hi_out = max_b + 256u;
+            return;
+        }
+    }
+    *lo_out = base + first * GS_PAGE_BYTES;
+    *hi_out = base + (last + 1u) * GS_PAGE_BYTES;
 }
 
 static u64 vram_bit(u32 base, u32 bufw, u32 x, u32 y, u32 psm) {
@@ -1087,23 +1125,20 @@ static int blk_mark(u32 blk, void *u) {
 static void gs_dirty_rect(u32 dbp, u32 dbw, u32 dpsm, u32 x, u32 y,
                           u32 w, u32 h) {
     gs_geom g;
-    u32 ppr, first, last;
+    u32 lo, hi;
     if (!w || !h) return;
     blk_walk(dbp, dbw, dpsm, x, y, w, h, blk_mark, NULL);
     gs_psm_geom(dpsm, &g);
     if (!dbw) dbw = g.pw;
-    ppr = dbw / g.pw;
-    if (!ppr) ppr = 1;
-    first = (y / g.ph) * ppr + (x / g.pw);
-    last  = gs_page_span(&g, dbw, x + w - 1u, y + h - 1u) - 1u;
-    if (last < first) last = first;
+    gs_rect_vram_range(&g, dbp, dbw, x, y, w, h, &lo, &hi);
     gs_fill_note(dbp, dbw, dpsm, w, h);
     gs_dirty_owner = dbp | 1u;
     gs_dirty_owner_bw = (u16)dbw;
     gs_dirty_owner_psm = (u8)dpsm;
-    gs_mark_dirty(dbp + first * GS_PAGE_BYTES,
-                  dbp + (last + 1u) * GS_PAGE_BYTES);
+    gs_dirty_owner_sub = (hi > lo && (hi - lo) < GS_PAGE_BYTES) ? 1u : 0u;
+    gs_mark_dirty(lo, hi);
     gs_dirty_owner = 0;
+    gs_dirty_owner_sub = 0;
 }
 
 #define TRXEXT_N 512
@@ -2058,9 +2093,9 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
             for (; n < 256u; n++) pal[n] = pal[n & 15u];
         }
         texcache_texels += (u64)tw * th;
-        const int redirect = gs_shadow_build(
-            tbp, tbw, tbp,
-            tbp + gs_page_span(&g, tbw, tw - 1u, th - 1u) * GS_PAGE_BYTES);
+        u32 tlo, thi;
+        gs_rect_vram_range(&g, tbp, tbw, 0u, 0u, tw, th, &tlo, &thi);
+        const int redirect = gs_shadow_build(tbp, tbw, tlo, thi);
         for (y = 0; y < th; y++) {
             u8 *row = tex_scratch + (size_t)y * tw * 4u;
             const u32 page_row = (y >> g.phsh) * ppr;
@@ -2349,14 +2384,15 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
             texmembers[old_bucket][slot / 64u] &= ~((u64)1 << (slot & 63u));
         }
         texmembers[texcache_bucket(t0, clut, lod)][slot / 64u] |= (u64)1 << (slot & 63u);
+        u32 tlo, thi;
+        gs_rect_vram_range(&g, tbp, tbw, 0u, 0u, tw, th, &tlo, &thi);
         texcache[slot].used = 1;
         texcache[slot].t0 = t0;
         texcache[slot].clut = clut;
         texcache[slot].lod = lod;
-        texcache[slot].tlo = tbp;
+        texcache[slot].tlo = tlo;
         texcache[slot].tbw = tbw;
-        texcache[slot].thi = tbp + gs_page_span(&g, tbw, tw - 1u, th - 1u)
-                                 * GS_PAGE_BYTES;
+        texcache[slot].thi = thi;
         texcache[slot].clo = cbp;
         texcache[slot].chi = cbp + GS_PAGE_BYTES;
         { u32 e = gs_content_epoch(tbp, tbw, texcache[slot].tlo,

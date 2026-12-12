@@ -11,11 +11,12 @@
 #include <io.h>
 #else
 #include <unistd.h>
-#include <sys/file.h>
-#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <strings.h>
 #endif
 
-#define MC_ENTRIES 1024
+#define MC_ENTRIES 4096
 #define MC_MAX_BYTES (64u * 1024u * 1024u)
 #define MC_HANDLES 32
 #define MC_PAGE_SIZE 512u
@@ -24,6 +25,7 @@
 #define MC_CLUSTER_PAGES 2u
 #define MC_CLUSTER_SIZE (MC_PAGE_SIZE * MC_CLUSTER_PAGES)
 #define MC_DEF_CLUSTERS 8192u
+#define MC_MAX_CLUSTERS 131072u
 #define MC_DEF_ALLOC_OFFSET 41u
 #define MC_DEF_ALLOC_END 8135u
 #define MC_FAT_FREE 0x7FFFFFFFu
@@ -146,6 +148,29 @@ static u32 used_clusters(mc_card *c) {
         }
     }
     return n;
+}
+
+static int mc_ieq(const char *a, const char *b) {
+#ifdef _WIN32
+    return _stricmp(a, b) == 0;
+#else
+    return strcasecmp(a, b) == 0;
+#endif
+}
+
+static int mc_has_ext(const char *name, const char *ext) {
+    size_t nl = strlen(name), el = strlen(ext);
+    return nl > el && mc_ieq(name + nl - el, ext);
+}
+
+static void mc_default_layout(u32 total_clusters, u32 *alloc_off, u32 *alloc_end) {
+    u32 fat_clusters = (total_clusters + 255u) / 256u;
+    u32 ifc_clusters = (fat_clusters + 255u) / 256u;
+    u32 first_ifc = 8u;
+    u32 aoff = first_ifc + ifc_clusters + fat_clusters;
+    u32 backup2_blk = (total_clusters / 8u) - 2u;
+    *alloc_off = aoff;
+    *alloc_end = backup2_blk * 8u - aoff;
 }
 
 static u32 card_alloc_limit(const mc_card *c) {
@@ -346,7 +371,7 @@ static int commit(mc_card *c) {
         for (u32 i = 0; i < 32u; i++)
             wr32(sb + 0xD0 + i * 4u, 0xFFFFFFFFu);
         sb[0x150] = 2u;    /* cardtype: PS2 */
-        sb[0x151] = 0x2Bu; /* cardflags: ECC + bad-block + erase=0xFF */
+        sb[0x151] = c->has_ecc ? 0x2Bu : 0x2Au; /* cardflags: bad-block + erase=0xFF (+ ECC if present) */
         w.page_written[0] = 1;
 
         /* Write IFC cluster(s) */
@@ -409,7 +434,17 @@ static int commit(mc_card *c) {
     free(w.fat);
 
 #ifdef _WIN32
-    if (ok && !MoveFileExA(temp, c->file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) ok = 0;
+    if (ok) {
+        int moved = 0;
+        for (int tries = 0; tries < 5; tries++) {
+            if (MoveFileExA(temp, c->file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                moved = 1;
+                break;
+            }
+            Sleep(20);
+        }
+        if (!moved) ok = 0;
+    }
 #else
     if (ok && rename(temp, c->file)) ok = 0;
 #endif
@@ -453,7 +488,9 @@ static int ps2r_read_cluster(ps2_reader *r, u32 abs_cluster, u8 out1024[1024]) {
     return 0;
 }
 
-static u8 *ps2r_read_chain(ps2_reader *r, u32 start_cluster, u32 byte_len) {
+static u8 *ps2r_read_chain_opt(ps2_reader *r, u32 start_cluster, u32 byte_len,
+                               int allow_short, u32 *out_len) {
+    if (out_len) *out_len = 0;
     if (!byte_len) return NULL;
     u8 *buf = (u8 *)malloc(byte_len);
     if (!buf) return NULL;
@@ -461,10 +498,12 @@ static u8 *ps2r_read_chain(ps2_reader *r, u32 start_cluster, u32 byte_len) {
     u8 tmp[MC_CLUSTER_SIZE];
     while (pos < byte_len) {
         if (cl >= r->alloc_end || steps++ >= r->alloc_end) {
+            if (allow_short && pos > 0) break;
             free(buf);
             return NULL;
         }
         if (ps2r_read_cluster(r, r->alloc_offset + cl, tmp) != 0) {
+            if (allow_short && pos > 0) break;
             free(buf);
             return NULL;
         }
@@ -472,12 +511,25 @@ static u8 *ps2r_read_chain(ps2_reader *r, u32 start_cluster, u32 byte_len) {
         memcpy(buf + pos, tmp, take);
         pos += take;
         if (pos >= byte_len) break;
-        if (cl >= r->fat_len) { free(buf); return NULL; }
+        if (cl >= r->fat_len) {
+            if (allow_short && pos > 0) break;
+            free(buf);
+            return NULL;
+        }
         u32 nxt = r->fat[cl];
-        if (!(nxt & 0x80000000u) || nxt == MC_FAT_EOC) { free(buf); return NULL; }
+        if (!(nxt & 0x80000000u) || nxt == MC_FAT_EOC) {
+            if (allow_short && pos > 0) break;
+            free(buf);
+            return NULL;
+        }
         cl = nxt & 0x7FFFFFFFu;
     }
+    if (out_len) *out_len = pos;
     return buf;
+}
+
+static u8 *ps2r_read_chain(ps2_reader *r, u32 start_cluster, u32 byte_len) {
+    return ps2r_read_chain_opt(r, start_cluster, byte_len, 0, NULL);
 }
 
 static int ps2r_add_entry(mc_card *c, const char *path, const u8 *ent512,
@@ -503,7 +555,7 @@ static int ps2r_add_entry(mc_card *c, const char *path, const u8 *ent512,
 
 static int ps2r_walk_dir(ps2_reader *r, mc_card *c, const char *dir_path,
                          u32 start_cluster, u32 expected_entries, int depth) {
-    if (depth > 8) return -1;
+    if (depth > 8) return 0;
     u8 clbuf[MC_CLUSTER_SIZE];
     u32 n_entries = expected_entries;
     if (n_entries == 0) {
@@ -513,12 +565,13 @@ static int ps2r_walk_dir(ps2_reader *r, mc_card *c, const char *dir_path,
         if (n_entries < 2u || n_entries > MC_ENTRIES * 2u) return -1;
         if (ps2r_add_entry(c, "/", clbuf, NULL, 0) != 0) return -1;
     }
-    u32 bytes = n_entries * 512u;
-    u8 *dirdata = ps2r_read_chain(r, start_cluster, bytes);
-    if (!dirdata) return -1;
+    if (n_entries > MC_ENTRIES * 2u) n_entries = MC_ENTRIES * 2u;
+    u32 bytes = n_entries * 512u, got_bytes = 0;
+    u8 *dirdata = ps2r_read_chain_opt(r, start_cluster, bytes, 1, &got_bytes);
+    if (!dirdata) return depth == 0 ? -1 : 0;
+    u32 actual_entries = got_bytes / 512u;
 
-    int rc = 0;
-    for (u32 i = 0; i < n_entries && rc == 0; i++) {
+    for (u32 i = 0; i < actual_entries; i++) {
         const u8 *ent = dirdata + (size_t)i * 512u;
         u16 mode = rd16(ent + 0x00);
         if (!(mode & 0x8000u)) continue; /* deleted / unused slot */
@@ -537,22 +590,36 @@ static int ps2r_walk_dir(ps2_reader *r, mc_card *c, const char *dir_path,
         u32 len = rd32(ent + 0x04);
         u32 cl  = rd32(ent + 0x10);
         if (mode & 0x20u) {
-            if (ps2r_add_entry(c, full, ent, NULL, 0) != 0) { rc = -1; break; }
+            if (ps2r_add_entry(c, full, ent, NULL, 0) != 0) {
+                ps2_log("memcard: entry table full, skipping '%s'", full);
+                continue;
+            }
             if (len >= 2u && cl < r->alloc_end) {
-                if (ps2r_walk_dir(r, c, full, cl, len, depth + 1) != 0) { rc = -1; break; }
+                if (ps2r_walk_dir(r, c, full, cl, len, depth + 1) != 0) {
+                    ps2_log("memcard: warning reading subdir '%s'", full);
+                }
             }
         } else if (mode & 0x10u) {
-            if (len > MC_MAX_BYTES) { rc = -1; break; }
+            if (len > MC_MAX_BYTES) {
+                ps2_log("memcard: skipping oversized entry '%s' (%u bytes)", full, len);
+                continue;
+            }
             u8 *fdata = NULL;
             if (len > 0) {
                 fdata = ps2r_read_chain(r, cl, len);
-                if (!fdata) { rc = -1; break; }
+                if (!fdata) {
+                    ps2_log("memcard: skipping unreadable file '%s' (%u bytes, cl=%u)", full, len, cl);
+                    continue;
+                }
             }
-            if (ps2r_add_entry(c, full, ent, fdata, len) != 0) { rc = -1; break; }
+            if (ps2r_add_entry(c, full, ent, fdata, len) != 0) {
+                ps2_log("memcard: entry table full, skipping '%s'", full);
+                continue;
+            }
         }
     }
     free(dirdata);
-    return rc;
+    return 0;
 }
 
 static int load_ps2_raw_file(mc_card *c, FILE *f, u64 fsize) {
@@ -561,23 +628,28 @@ static int load_ps2_raw_file(mc_card *c, FILE *f, u64 fsize) {
     rewind(f);
     if (fread(sb, 1, MC_PAGE_SIZE, f) != MC_PAGE_SIZE) return -1;
 
-    /* Check if unformatted (all 0xFF or all 0x00) */
+    /* Check if unformatted (all 0xFF or all 0x00) for 8/16/32/64/128 MB cards (ECC or raw) */
     if (memcmp(sb, ps2_magic, 28) != 0) {
         int all_ff = 1, all_00 = 1;
         for (u32 i = 0; i < MC_PAGE_SIZE; i++) {
             if (sb[i] != 0xFFu) all_ff = 0;
             if (sb[i] != 0x00u) all_00 = 0;
         }
-        if ((all_ff || all_00) && (fsize % (MC_DEF_CLUSTERS * MC_CLUSTER_PAGES) == 0)) {
-            u64 stride = fsize / (MC_DEF_CLUSTERS * MC_CLUSTER_PAGES);
-            if (stride == MC_PAGE_ECC || stride == MC_PAGE_SIZE) {
-                c->has_ecc = (stride == MC_PAGE_ECC);
-                c->clusters_per_card = MC_DEF_CLUSTERS;
-                c->alloc_offset = MC_DEF_ALLOC_OFFSET;
-                c->alloc_end = MC_DEF_ALLOC_END;
-                c->formatted = 0;
-                c->dirty = 0;
-                return 0;
+        if (all_ff || all_00) {
+            for (u32 mult = 1u; mult <= 16u; mult *= 2u) {
+                u32 cpc = MC_DEF_CLUSTERS * mult;
+                u64 pages = (u64)cpc * MC_CLUSTER_PAGES;
+                if (fsize == pages * MC_PAGE_ECC || fsize == pages * MC_PAGE_SIZE) {
+                    u32 aoff = 0, aend = 0;
+                    mc_default_layout(cpc, &aoff, &aend);
+                    c->has_ecc = (fsize == pages * MC_PAGE_ECC);
+                    c->clusters_per_card = cpc;
+                    c->alloc_offset = aoff;
+                    c->alloc_end = aend;
+                    c->formatted = 0;
+                    c->dirty = 0;
+                    return 0;
+                }
             }
         }
         return -1;
@@ -590,7 +662,7 @@ static int load_ps2_raw_file(mc_card *c, FILE *f, u64 fsize) {
     u32 alloc_end = rd32(sb + 0x38);
     u32 root_cl   = rd32(sb + 0x3C);
     if (page_len != MC_PAGE_SIZE || ppc != MC_CLUSTER_PAGES
-        || cpc < MC_DEF_CLUSTERS || cpc > 65536u
+        || cpc < MC_DEF_CLUSTERS || cpc > MC_MAX_CLUSTERS
         || alloc_off >= cpc || alloc_end == 0 || alloc_off + alloc_end > cpc
         || root_cl >= alloc_end)
         return -1;
@@ -604,6 +676,12 @@ static int load_ps2_raw_file(mc_card *c, FILE *f, u64 fsize) {
         r.has_ecc = 1;
         r.page_stride = MC_PAGE_ECC;
     } else if (fsize == expected_raw) {
+        r.has_ecc = 0;
+        r.page_stride = MC_PAGE_SIZE;
+    } else if (fsize > expected_ecc && (sb[0x151] & 1u)) {
+        r.has_ecc = 1;
+        r.page_stride = MC_PAGE_ECC;
+    } else if (fsize >= expected_raw) {
         r.has_ecc = 0;
         r.page_stride = MC_PAGE_SIZE;
     } else {
@@ -700,10 +778,427 @@ static u64 file_size_fp(FILE *f) {
 }
 
 static int file_exists(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fclose(f);
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static int mc_ensure_root(mc_card *c) {
+    if (!c->formatted) {
+        clear_card(c);
+        c->formatted = 1;
+    }
+    if (find(c, "/") < 0) {
+        for (int i = 0; i < MC_ENTRIES; i++) {
+            if (!c->e[i].path[0]) {
+                make_entry(&c->e[i], "/", 1);
+                return 0;
+            }
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int mc_add_imported_entry(mc_card *c, const char *path, int is_dir,
+                                 u16 mode, const u8 created[8], const u8 modified[8],
+                                 u32 attr, u8 *data, u32 size) {
+    if (find(c, path) >= 0) { free(data); return 0; }
+    int slot = -1;
+    for (int i = 0; i < MC_ENTRIES; i++) {
+        if (!c->e[i].path[0]) { slot = i; break; }
+    }
+    if (slot < 0) { free(data); return -1; }
+    mc_entry *e = &c->e[slot];
+    memset(e, 0, sizeof *e);
+    snprintf(e->path, sizeof e->path, "%s", path);
+    if (created) memcpy(e->info + 0, created, 8);
+    else stamp(e->info + 0);
+    if (modified) memcpy(e->info + 8, modified, 8);
+    else memcpy(e->info + 8, e->info + 0, 8);
+    wr32(e->info + 16, is_dir ? 0u : size);
+    if (is_dir)
+        wr16(e->info + 20, (u16)(((mode & ~0x4010u) | 0x8427u)));
+    else
+        wr16(e->info + 20, (u16)(((mode & ~0x4020u) | 0x8497u)));
+    wr32(e->info + 24, attr);
+    e->data = is_dir ? NULL : data;
+    e->size = is_dir ? 0u : size;
+    if (is_dir) free(data);
+    return 0;
+}
+
+static int mc_valid_ps2_name(const char *s) {
+    if (!s || !s[0] || !strcmp(s, ".") || !strcmp(s, "..")) return 0;
+    if (strlen(s) > 31) return 0;
+    if (strpbrk(s, "/\\:*?\"<>|")) return 0;
     return 1;
+}
+
+/* Import EMS / uLaunchELF / MyMC++ .psu save into card if folder does not yet exist */
+static int import_psu_file(mc_card *c, const char *filepath) {
+    FILE *f = fopen(filepath, "rb");
+    if (!f) return 0;
+    u64 fsize = file_size_fp(f);
+    if (fsize < 1536u || fsize > MC_MAX_BYTES) { fclose(f); return 0; }
+
+    u8 hdr[512];
+    if (fread(hdr, 1, 512, f) != 512) { fclose(f); return 0; }
+    u16 dmode = rd16(hdr + 0x00);
+    u32 n_entries = rd32(hdr + 0x04);
+    char dname[33];
+    memcpy(dname, hdr + 0x40, 32);
+    dname[32] = 0;
+    if ((dmode & 0x8020u) != 0x8020u || n_entries < 2u || n_entries > 512u || !mc_valid_ps2_name(dname)) {
+        fclose(f);
+        return 0;
+    }
+
+    char dpath[64];
+    snprintf(dpath, sizeof dpath, "/%.31s", dname);
+    if (find(c, dpath) >= 0) { fclose(f); return 0; }
+    if (mc_ensure_root(c) != 0) { fclose(f); return 0; }
+    if (mc_add_imported_entry(c, dpath, 1, dmode, hdr + 0x08, hdr + 0x18,
+                              rd32(hdr + 0x20), NULL, 0) != 0) {
+        fclose(f);
+        return 0;
+    }
+
+    u32 imported_files = 0;
+    for (u32 i = 0; i < n_entries; i++) {
+        u8 ent[512];
+        if (fread(ent, 1, 512, f) != 512) break;
+        u16 mode = rd16(ent + 0x00);
+        u32 len  = rd32(ent + 0x04);
+        char fname[33];
+        memcpy(fname, ent + 0x40, 32);
+        fname[32] = 0;
+        if (!strcmp(fname, ".") || !strcmp(fname, "..")) continue;
+        if (!(mode & 0x8000u) || (mode & 0x20u)) continue;
+        if (len > MC_MAX_BYTES || !mc_valid_ps2_name(fname)) break;
+
+        u8 *fdata = NULL;
+        if (len > 0) {
+            fdata = (u8 *)malloc(len);
+            if (!fdata || fread(fdata, 1, len, f) != len) {
+                free(fdata);
+                break;
+            }
+            u32 pad = (1024u - (len & 1023u)) & 1023u;
+            if (pad) {
+#ifdef _WIN32
+                _fseeki64(f, (__int64)pad, SEEK_CUR);
+#else
+                fseeko(f, (off_t)pad, SEEK_CUR);
+#endif
+            }
+        }
+        char fpath[128];
+        snprintf(fpath, sizeof fpath, "%s/%.31s", dpath, fname);
+        if (mc_add_imported_entry(c, fpath, 0, mode, ent + 0x08, ent + 0x18,
+                                  rd32(ent + 0x20), fdata, len) == 0) {
+            imported_files++;
+        }
+    }
+    fclose(f);
+    if (imported_files > 0) {
+        c->dirty = 1;
+        ps2_log("memcard: imported .psu save '%s' -> '%s' (%u files)", filepath, dpath, imported_files);
+        return 1;
+    }
+    { int di = find(c, dpath); if (di >= 0) memset(&c->e[di], 0, sizeof(c->e[di])); }
+    return 0;
+}
+
+/* Import PS3 exported PS2 .psv save into card if folder does not yet exist */
+static int import_psv_file(mc_card *c, const char *filepath) {
+    FILE *f = fopen(filepath, "rb");
+    if (!f) return 0;
+    u64 fsize = file_size_fp(f);
+    if (fsize < 0xA0u || fsize > MC_MAX_BYTES) { fclose(f); return 0; }
+
+    u8 hdr[0xA0];
+    if (fread(hdr, 1, sizeof hdr, f) != sizeof hdr) { fclose(f); return 0; }
+    if (hdr[0] != 0x00u || hdr[1] != 'V' || hdr[2] != 'S' || hdr[3] != 'P') { fclose(f); return 0; }
+    if (rd32(hdr + 0x3C) != 2u) { fclose(f); return 0; } /* PS2 save type = 2 */
+    u32 nfiles = rd32(hdr + 0x64);
+    if (nfiles == 0u || nfiles > 512u || 0xA0u + (u64)nfiles * 60u > fsize) { fclose(f); return 0; }
+
+    char dname[33];
+    memcpy(dname, hdr + 0x68 + 24, 32);
+    dname[32] = 0;
+    if (!mc_valid_ps2_name(dname)) { fclose(f); return 0; }
+
+    char dpath[64];
+    snprintf(dpath, sizeof dpath, "/%.31s", dname);
+    if (find(c, dpath) >= 0) { fclose(f); return 0; }
+
+    u8 *ftab = (u8 *)malloc((size_t)nfiles * 60u);
+    if (!ftab || fread(ftab, 60u, nfiles, f) != nfiles) { free(ftab); fclose(f); return 0; }
+
+    if (mc_ensure_root(c) != 0) { free(ftab); fclose(f); return 0; }
+    if (mc_add_imported_entry(c, dpath, 1, (u16)rd32(hdr + 0x68 + 20),
+                              hdr + 0x68, hdr + 0x68 + 8, 0u, NULL, 0) != 0) {
+        free(ftab);
+        fclose(f);
+        return 0;
+    }
+
+    u32 imported_files = 0;
+    for (u32 i = 0; i < nfiles; i++) {
+        const u8 *fe = ftab + (size_t)i * 60u;
+        u32 len = rd32(fe + 16);
+        u16 mode = (u16)rd32(fe + 20);
+        u32 pos = rd32(fe + 56);
+        char fname[33];
+        memcpy(fname, fe + 24, 32);
+        fname[32] = 0;
+        if (!mc_valid_ps2_name(fname) || len > MC_MAX_BYTES || (u64)pos + len > fsize) continue;
+        u8 *fdata = NULL;
+        if (len > 0) {
+            fdata = (u8 *)malloc(len);
+            if (!fdata) continue;
+#ifdef _WIN32
+            if (_fseeki64(f, (__int64)pos, SEEK_SET) != 0 || fread(fdata, 1, len, f) != len) {
+                free(fdata); continue;
+            }
+#else
+            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 || fread(fdata, 1, len, f) != len) {
+                free(fdata); continue;
+            }
+#endif
+        }
+        char fpath[128];
+        snprintf(fpath, sizeof fpath, "%s/%.31s", dpath, fname);
+        if (mc_add_imported_entry(c, fpath, 0, mode, fe, fe + 8, 0u, fdata, len) == 0) {
+            imported_files++;
+        }
+    }
+    free(ftab);
+    fclose(f);
+    if (imported_files > 0) {
+        c->dirty = 1;
+        ps2_log("memcard: imported .psv save '%s' -> '%s' (%u files)", filepath, dpath, imported_files);
+        return 1;
+    }
+    { int di = find(c, dpath); if (di >= 0) memset(&c->e[di], 0, sizeof(c->e[di])); }
+    return 0;
+}
+
+/* Import a PCSX2 Folder Memory Card save directory (contains icon.sys) if not yet on card */
+static int import_folder_save(mc_card *c, const char *disk_dir, const char *save_name) {
+    if (!mc_valid_ps2_name(save_name)) return 0;
+    char iconsys[1100];
+    snprintf(iconsys, sizeof iconsys, "%s/icon.sys", disk_dir);
+    if (!file_exists(iconsys)) return 0;
+
+    char dpath[64];
+    snprintf(dpath, sizeof dpath, "/%.31s", save_name);
+    if (find(c, dpath) >= 0) return 0;
+    if (mc_ensure_root(c) != 0) return 0;
+    if (mc_add_imported_entry(c, dpath, 1, 0x8427u, NULL, NULL, 0u, NULL, 0) != 0) return 0;
+
+    u32 imported_files = 0;
+#ifdef _WIN32
+    char pat[1100];
+    snprintf(pat, sizeof pat, "%s/*", disk_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (!mc_valid_ps2_name(fd.cFileName)) continue;
+            if (mc_has_ext(fd.cFileName, ".lock") || mc_has_ext(fd.cFileName, ".tmp")) continue;
+            char fdisk[1400];
+            snprintf(fdisk, sizeof fdisk, "%s/%s", disk_dir, fd.cFileName);
+            FILE *ff = fopen(fdisk, "rb");
+            if (!ff) continue;
+            u64 sz = file_size_fp(ff);
+            if (sz > MC_MAX_BYTES) { fclose(ff); continue; }
+            u8 *fdata = NULL;
+            if (sz > 0) {
+                fdata = (u8 *)malloc((size_t)sz);
+                if (!fdata || fread(fdata, 1, (size_t)sz, ff) != (size_t)sz) {
+                    free(fdata); fclose(ff); continue;
+                }
+            }
+            fclose(ff);
+            char fpath[128];
+            snprintf(fpath, sizeof fpath, "%s/%.31s", dpath, fd.cFileName);
+            if (mc_add_imported_entry(c, fpath, 0, 0x8497u, NULL, NULL, 0u, fdata, (u32)sz) == 0)
+                imported_files++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *dp = opendir(disk_dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (!mc_valid_ps2_name(de->d_name)) continue;
+            if (mc_has_ext(de->d_name, ".lock") || mc_has_ext(de->d_name, ".tmp")) continue;
+            char fdisk[1400];
+            snprintf(fdisk, sizeof fdisk, "%s/%s", disk_dir, de->d_name);
+            struct stat st;
+            if (stat(fdisk, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if ((u64)st.st_size > MC_MAX_BYTES) continue;
+            FILE *ff = fopen(fdisk, "rb");
+            if (!ff) continue;
+            u32 sz = (u32)st.st_size;
+            u8 *fdata = NULL;
+            if (sz > 0) {
+                fdata = (u8 *)malloc(sz);
+                if (!fdata || fread(fdata, 1, sz, ff) != sz) {
+                    free(fdata); fclose(ff); continue;
+                }
+            }
+            fclose(ff);
+            char fpath[128];
+            snprintf(fpath, sizeof fpath, "%s/%.31s", dpath, de->d_name);
+            if (mc_add_imported_entry(c, fpath, 0, 0x8497u, NULL, NULL, 0u, fdata, sz) == 0)
+                imported_files++;
+        }
+        closedir(dp);
+    }
+#endif
+    if (imported_files > 0) {
+        c->dirty = 1;
+        ps2_log("memcard: imported folder save '%s' -> '%s' (%u files)", disk_dir, dpath, imported_files);
+        return 1;
+    }
+    { int di = find(c, dpath); if (di >= 0) memset(&c->e[di], 0, sizeof(c->e[di])); }
+    return 0;
+}
+
+static void scan_and_import_saves(mc_card *c, const char *root) {
+    int imported = 0;
+#ifdef _WIN32
+    char pat[1060];
+    snprintf(pat, sizeof pat, "%s/*", root);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            char full[1100];
+            snprintf(full, sizeof full, "%s/%s", root, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (import_folder_save(c, full, fd.cFileName)) {
+                    imported = 1;
+                } else if (mc_ieq(fd.cFileName, "Mcd001") || mc_ieq(fd.cFileName, "Mcd001.ps2")
+                           || mc_ieq(fd.cFileName, "card0")) {
+                    /* PCSX2 Folder Memory Card layout: saves/Mcd001/<save_dir>/icon.sys */
+                    char subpat[1150];
+                    snprintf(subpat, sizeof subpat, "%s/*", full);
+                    WIN32_FIND_DATAA sfd;
+                    HANDLE sh = FindFirstFileA(subpat, &sfd);
+                    if (sh != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (!(sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                            if (!strcmp(sfd.cFileName, ".") || !strcmp(sfd.cFileName, "..")) continue;
+                            char sfull[1400];
+                            snprintf(sfull, sizeof sfull, "%s/%s", full, sfd.cFileName);
+                            if (import_folder_save(c, sfull, sfd.cFileName)) imported = 1;
+                        } while (FindNextFileA(sh, &sfd));
+                        FindClose(sh);
+                    }
+                }
+            } else if (mc_has_ext(fd.cFileName, ".psu")) {
+                if (import_psu_file(c, full)) imported = 1;
+            } else if (mc_has_ext(fd.cFileName, ".psv")) {
+                if (import_psv_file(c, full)) imported = 1;
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *dp = opendir(root);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char full[1100];
+            snprintf(full, sizeof full, "%s/%s", root, de->d_name);
+            struct stat st;
+            if (stat(full, &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                if (import_folder_save(c, full, de->d_name)) {
+                    imported = 1;
+                } else if (mc_ieq(de->d_name, "Mcd001") || mc_ieq(de->d_name, "card0")) {
+                    DIR *sdp = opendir(full);
+                    if (sdp) {
+                        struct dirent *sde;
+                        while ((sde = readdir(sdp)) != NULL) {
+                            if (!strcmp(sde->d_name, ".") || !strcmp(sde->d_name, "..")) continue;
+                            char sfull[1400];
+                            snprintf(sfull, sizeof sfull, "%s/%s", full, sde->d_name);
+                            struct stat sst;
+                            if (stat(sfull, &sst) == 0 && S_ISDIR(sst.st_mode)) {
+                                if (import_folder_save(c, sfull, sde->d_name)) imported = 1;
+                            }
+                        }
+                        closedir(sdp);
+                    }
+                }
+            } else if (mc_has_ext(de->d_name, ".psu")) {
+                if (import_psu_file(c, full)) imported = 1;
+            } else if (mc_has_ext(de->d_name, ".psv")) {
+                if (import_psv_file(c, full)) imported = 1;
+            }
+        }
+        closedir(dp);
+    }
+#endif
+    if (imported) commit(c);
+}
+
+static int find_any_card_image(const char *root, char *out, size_t outsz) {
+#ifdef _WIN32
+    char pat[1060];
+    snprintf(pat, sizeof pat, "%s/*", root);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const char *n = fd.cFileName;
+        if (mc_ieq(n, "card1.ps2") || mc_ieq(n, "Mcd002.ps2")
+            || mc_ieq(n, "card1.vm2") || mc_ieq(n, "card1.mcd")
+            || mc_ieq(n, "card1.mc2") || mc_ieq(n, "card1.bin")) continue;
+        if (mc_has_ext(n, ".ps2") || mc_has_ext(n, ".vm2")
+            || mc_has_ext(n, ".mcd") || mc_has_ext(n, ".mc2")) {
+            snprintf(out, outsz, "%s/%s", root, n);
+            found = 1;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return found;
+#else
+    DIR *dp = opendir(root);
+    if (!dp) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *n = de->d_name;
+        if (mc_ieq(n, "card1.ps2") || mc_ieq(n, "Mcd002.ps2")
+            || mc_ieq(n, "card1.vm2") || mc_ieq(n, "card1.mcd")
+            || mc_ieq(n, "card1.mc2") || mc_ieq(n, "card1.bin")) continue;
+        if (mc_has_ext(n, ".ps2") || mc_has_ext(n, ".vm2")
+            || mc_has_ext(n, ".mcd") || mc_has_ext(n, ".mc2")) {
+            snprintf(out, outsz, "%s/%s", root, n);
+            found = 1;
+            break;
+        }
+    }
+    closedir(dp);
+    return found;
+#endif
 }
 
 static int load_card(int port) {
@@ -721,39 +1216,44 @@ static int load_card(int port) {
     if (strlen(root) > 900) { c->failed = 1; return -5; }
     ps2_mkdir_p(root);
 
-    /* Resolution order:
-       1. <root>/card0.ps2  (native standard PS2/PCSX2 8MB image)
-       2. <root>/Mcd001.ps2 (drop-in PCSX2 filename)
-       3. <root>/card0.ps2mc (legacy AC5MC01 -> auto-migrated into card0.ps2!) */
-    char ps2_path[1024], pcsx2_path[1024], legacy_path[1024];
+    /* Resolution order (no .lock file created so saves can be freely copied):
+       1. <root>/card0.ps2, Mcd001.ps2, card0.vm2/mcd/mc2/bin, Mcd001.mcd/bin
+       2. (port 0) Any other *.ps2 / *.vm2 / *.mcd / *.mc2 image in <root>/
+       3. <root>/card0.ps2mc (legacy AC5MC01 -> auto-migrated into card0.ps2)
+       4. Otherwise create a new standard 8MB PS2/PCSX2 card at <root>/card0.ps2 */
+    char ps2_path[1024], legacy_path[1024], cand[1024];
     snprintf(ps2_path, sizeof ps2_path, "%s/card%d.ps2", root, port);
-    snprintf(pcsx2_path, sizeof pcsx2_path, "%s/Mcd%03d.ps2", root, port + 1);
     snprintf(legacy_path, sizeof legacy_path, "%s/card%d.ps2mc", root, port);
 
-    int migrating_legacy = 0;
-    if (file_exists(ps2_path)) {
-        snprintf(c->file, sizeof c->file, "%s", ps2_path);
-    } else if (file_exists(pcsx2_path)) {
-        snprintf(c->file, sizeof c->file, "%s", pcsx2_path);
-    } else {
+    static const char *const card_fmts[] = {
+        "%s/card%d.ps2",
+        "%s/Mcd%03d.ps2",
+        "%s/card%d.vm2",
+        "%s/card%d.mcd",
+        "%s/card%d.mc2",
+        "%s/card%d.bin",
+        "%s/Mcd%03d.mcd",
+        "%s/Mcd%03d.bin",
+    };
+
+    int found_img = 0, migrating_legacy = 0;
+    for (size_t i = 0; i < sizeof(card_fmts) / sizeof(card_fmts[0]); i++) {
+        int arg = strstr(card_fmts[i], "Mcd") ? (port + 1) : port;
+        snprintf(cand, sizeof cand, card_fmts[i], root, arg);
+        if (file_exists(cand)) {
+            snprintf(c->file, sizeof c->file, "%s", cand);
+            found_img = 1;
+            break;
+        }
+    }
+    if (!found_img && port == 0 && find_any_card_image(root, cand, sizeof cand)) {
+        snprintf(c->file, sizeof c->file, "%s", cand);
+        found_img = 1;
+    }
+    if (!found_img) {
         snprintf(c->file, sizeof c->file, "%s", ps2_path);
         if (file_exists(legacy_path)) migrating_legacy = 1;
     }
-
-    char lockpath[1060];
-    snprintf(lockpath, sizeof lockpath, "%s.lock", c->file);
-#ifdef _WIN32
-    HANDLE lock = CreateFileA(lockpath, GENERIC_READ | GENERIC_WRITE, 0, NULL,
-                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (lock == INVALID_HANDLE_VALUE) { c->failed = 1; return -5; }
-#else
-    int lock = open(lockpath, O_CREAT | O_RDWR, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
-        if (lock >= 0) close(lock);
-        c->failed = 1;
-        return -5;
-    }
-#endif
 
     if (migrating_legacy) {
         FILE *lf = fopen(legacy_path, "rb");
@@ -763,6 +1263,7 @@ static int load_card(int port) {
             if (commit(c) != 0) { c->failed = 1; return -5; }
             ps2_log("memcard: migrated legacy '%s' -> PS2/PCSX2 standard '%s' (original preserved)",
                     legacy_path, c->file);
+            if (port == 0) scan_and_import_saves(c, root);
             return 0;
         }
         if (lf) fclose(lf);
@@ -779,6 +1280,7 @@ static int load_card(int port) {
         c->dirty = 1;
         if (commit(c)) { c->failed = 1; return -5; }
         ps2_log("memcard: created standard PS2/PCSX2 8MB card '%s'", c->file);
+        if (port == 0) scan_and_import_saves(c, root);
         return 0;
     }
 
@@ -791,22 +1293,26 @@ static int load_card(int port) {
             c->dirty = 1;
             if (commit(c) != 0) { c->failed = 1; return -5; }
             ps2_log("memcard: upgraded legacy format in '%s' to PS2/PCSX2 standard .ps2", c->file);
+            if (port == 0) scan_and_import_saves(c, root);
             return 0;
         }
         fclose(f);
         clear_card(c);
         c->failed = 1;
-        ps2_log("memcard: invalid card '%s'; refusing to overwrite it", c->file);
+        ps2_log("memcard: invalid card '%s' (%llu bytes); refusing to overwrite it",
+                c->file, (unsigned long long)fsize);
         return -5;
     }
     fclose(f);
     {
         u32 nfiles = 0;
         for (int i = 0; i < MC_ENTRIES; i++) if (c->e[i].path[0]) nfiles++;
-        ps2_log("memcard: loaded PS2/PCSX2 card '%s' (%u MB, %s, %u entries)",
+        ps2_log("memcard: loaded PS2/PCSX2 card '%s' (%u MB, %s, %s, %u entries)",
                 c->file, c->clusters_per_card / 1024u,
-                c->has_ecc ? "ECC" : "no-ECC", nfiles);
+                c->has_ecc ? "ECC" : "no-ECC",
+                c->formatted ? "formatted" : "unformatted", nfiles);
     }
+    if (port == 0) scan_and_import_saves(c, root);
     return 0;
 }
 

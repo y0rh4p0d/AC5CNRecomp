@@ -4,5 +4,11 @@ Imported commit: d21b8ac (2026-12-22)
 
 Local modifications kept strictly minimal for upstream syncability:
 - tests/iop_import_tests.cpp: use localtime_s on _WIN32 (MinGW GCC compatibility)
-- Zero modifications to include/ or src/. All Ace Combat 5 host integration lives in
-  runtime/include/ps2_iop_bridge.h and runtime/src/ps2_iop_bridge.cpp.
+- src/emulator/iop_emulator.cpp: add thvpool (CreateVpl/DeleteVpl/AllocateVpl/FreeVpl/ReferVplStatus)
+  and thfpool (CreateFpl/DeleteFpl/AllocateFpl/FreeFpl/ReferFplStatus) import
+  dispatch needed by Ace Combat 5's NUFILE.IRX.
+- src/emulator/imports/iop_cdvd.cpp: support ISO9660 sceCdSearchFile lookup on
+  HostPathKind::CdImage disc images in addition to virtual CdRoot directories.
+- src/ps2_path.cpp: recognize Namco's "cd:" prefix alongside "cdrom:" / "cdrom0:".
+- All Ace Combat 5 host integration lives in runtime/include/ps2_iop_bridge.h and
+  runtime/src/ps2_iop_bridge.cpp.

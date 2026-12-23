@@ -625,23 +625,153 @@ namespace ps2x::iop::detail
             return &nodes[current];
         }
 
+        bool ensureImageOpen()
+        {
+            if (imageHandle != 0u)
+                return true;
+            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
+            if (imagePath.empty())
+                return false;
+            imageHandle = host.openHostFile(imagePath);
+            return imageHandle != 0u;
+        }
+
+        bool searchIsoImage(std::string_view guestPath,
+                            uint32_t &outLsn,
+                            uint32_t &outSize,
+                            std::string &outLeaf,
+                            bool &outDirectory)
+        {
+            if (!ensureImageOpen())
+                return false;
+
+            const ParsedPs2Path parsed = parsePs2Path(guestPath);
+            if (!parsed || parsed.device != Ps2PathDevice::Cdrom)
+                return false;
+
+            auto readLe32 = [](const uint8_t *p) -> uint32_t
+            {
+                return static_cast<uint32_t>(p[0]) |
+                       (static_cast<uint32_t>(p[1]) << 8u) |
+                       (static_cast<uint32_t>(p[2]) << 16u) |
+                       (static_cast<uint32_t>(p[3]) << 24u);
+            };
+
+            std::array<uint8_t, kSectorSize> pvd{};
+            size_t got = 0u;
+            if (!host.readHostFile(imageHandle,
+                                   static_cast<uint64_t>(kPrimaryVolumeDescriptorLsn) * kSectorSize,
+                                   pvd.data(), pvd.size(), got) ||
+                got != pvd.size() ||
+                std::memcmp(pvd.data() + 1u, "CD001", 5u) != 0)
+            {
+                return false;
+            }
+
+            uint32_t dirLsn = readLe32(pvd.data() + 156u + 2u);
+            uint32_t dirSize = readLe32(pvd.data() + 156u + 10u);
+            bool isDir = true;
+            std::string leaf;
+
+            size_t begin = 0u;
+            while (begin <= parsed.path.size())
+            {
+                const size_t end = parsed.path.find('/', begin);
+                const size_t length = (end == std::string::npos) ? parsed.path.size() - begin : end - begin;
+                const std::string_view component(parsed.path.data() + begin, length);
+                begin = (end == std::string::npos) ? parsed.path.size() + 1u : end + 1u;
+
+                if (component.empty() || component == ".")
+                    continue;
+                if (component == ".." || !isDir)
+                    return false;
+
+                const std::string wanted = normalizedIsoComponent(component);
+                const uint32_t dirBytes = std::min<uint32_t>(dirSize, 1024u * 1024u);
+                std::vector<uint8_t> dirBuf(dirBytes, 0u);
+                size_t dirRead = 0u;
+                if (dirBytes == 0u ||
+                    !host.readHostFile(imageHandle,
+                                       static_cast<uint64_t>(dirLsn) * kSectorSize,
+                                       dirBuf.data(), dirBuf.size(), dirRead) ||
+                    dirRead < 34u)
+                {
+                    return false;
+                }
+
+                bool found = false;
+                size_t pos = 0u;
+                while (pos < dirRead)
+                {
+                    const uint8_t recLen = dirBuf[pos];
+                    if (recLen == 0u)
+                    {
+                        pos = ((pos / kSectorSize) + 1u) * kSectorSize;
+                        continue;
+                    }
+                    if (pos + recLen > dirRead || recLen < 34u)
+                        break;
+                    const uint8_t idLen = dirBuf[pos + 32u];
+                    if (33u + idLen <= recLen && idLen > 0u)
+                    {
+                        const uint8_t first = dirBuf[pos + 33u];
+                        if (!(idLen == 1u && (first == 0u || first == 1u)))
+                        {
+                            const std::string_view rawId(
+                                reinterpret_cast<const char *>(dirBuf.data() + pos + 33u), idLen);
+                            const std::string norm = normalizedIsoComponent(rawId);
+                            if (norm == wanted)
+                            {
+                                dirLsn = readLe32(dirBuf.data() + pos + 2u);
+                                dirSize = readLe32(dirBuf.data() + pos + 10u);
+                                isDir = (dirBuf[pos + 25u] & 2u) != 0u;
+                                leaf = norm;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    pos += recLen;
+                }
+                if (!found)
+                    return false;
+            }
+
+            outLsn = dirLsn;
+            outSize = dirSize;
+            outLeaf = std::move(leaf);
+            outDirectory = isDir;
+            return true;
+        }
+
         bool searchFile(uint32_t resultAddress, uint32_t nameAddress)
         {
             if (resultAddress == 0u || nameAddress == 0u)
                 return false;
 
             const std::string guestPath = memory.readString(nameAddress, 1024u);
-            IsoNode *node = findVirtualIsoNode(guestPath);
-            if (!node)
-                return false;
+            uint32_t lsn = 0u;
+            uint32_t size = 0u;
+            std::string leaf;
+            bool isDir = false;
+
+            if (!searchIsoImage(guestPath, lsn, size, leaf, isDir))
+            {
+                IsoNode *node = findVirtualIsoNode(guestPath);
+                if (!node)
+                    return false;
+                lsn = node->lsn;
+                size = node->size;
+                leaf = normalizedIsoComponent(node->identifier);
+                isDir = node->directory;
+            }
 
             // sceCdlFILE: lsn, size, name[16], date/flags[8].
             std::array<uint8_t, 32u> result{};
-            writeLe32(result.data(), node->lsn);
-            writeLe32(result.data() + 4u, node->size);
-            const std::string leaf = normalizedIsoComponent(node->identifier);
+            writeLe32(result.data(), lsn);
+            writeLe32(result.data() + 4u, size);
             std::memcpy(result.data() + 8u, leaf.data(), std::min<size_t>(16u, leaf.size()));
-            result[24u] = node->directory ? 2u : 0u;
+            result[24u] = isDir ? 2u : 0u;
             return memory.writeRam(resultAddress, result.data(), result.size());
         }
 

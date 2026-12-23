@@ -66,6 +66,12 @@ namespace ps2x::iop
             result.deviceName = "cdrom";
             prefixLength = 6u;
         }
+        else if (lower.rfind("cd:", 0u) == 0u)
+        {
+            result.device = Ps2PathDevice::Cdrom;
+            result.deviceName = "cd";
+            prefixLength = 3u;
+        }
         else if (lower.rfind("mc0:", 0u) == 0u)
         {
             result.device = Ps2PathDevice::MemoryCard0;

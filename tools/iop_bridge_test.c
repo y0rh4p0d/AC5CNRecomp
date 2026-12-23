@@ -255,27 +255,40 @@ int main(void) {
     CHECK(ctx.r[2].sw[0] == 0, "Mode 2 SifFreeIopHeap succeeds");
     ps2_iop_emu_set_enabled(1);
 
-    /* 5) Generic ps2xIOP service (dbcman) activation + RPC routing */
+    /* 5) Host-owned peripheral services (MCSERV, PADMAN/DBCMAN, USBD/FS2/LGDEV)
+     *    must yield to AC5 native HLE in BOTH mode 1 and mode 2 so they never
+     *    conflict with SDL input / saves or busy-spin on unemulated OHCI USB. */
     u32 path_buf = 0x00010800u;
     const char *dbc_path = "cdrom0:\\DBCMAN.IRX;1";
     ps2_put_mem(path_buf, dbc_path, strlen(dbc_path) + 1);
     ctx.r[4].ud[0] = path_buf; ctx.r[5].ud[0] = 0; ctx.r[6].ud[0] = 0; ctx.r[7].ud[0] = 0;
     hle_sceSifLoadModule(&ctx);
-    CHECK(ps2_iop_emu_can_bind_rpc(0x80001300u), "DBCMAN load activates ps2xIOP SID 0x80001300");
+    CHECK(!ps2_iop_emu_can_bind_rpc(0x80001300u),
+          "DBCMAN SID 0x80001300 yields to AC5 native dbc_rpc");
 
-    /* 5b) Host-owned services (MCSERV, NUSOUND, NUSNDSTR, NUFILE) must NOT be hijacked by ps2xIOP */
     const char *mc_path = "rom0:MCSERV";
     ps2_put_mem(path_buf, mc_path, strlen(mc_path) + 1);
     ctx.r[4].ud[0] = path_buf; ctx.r[5].ud[0] = 0; ctx.r[6].ud[0] = 0; ctx.r[7].ud[0] = 0;
     hle_sceSifLoadModule(&ctx);
     CHECK(!ps2_iop_emu_can_bind_rpc(0x80000400u),
           "MCSERV SID 0x80000400 yields to AC5 native ps2_memcard_rpc");
+    CHECK(!ps2_iop_emu_can_bind_rpc(0x046D046Du),
+          "LGDEV SID 0x046D046D yields to AC5 native lgdev_rpc");
     CHECK(!ps2_iop_emu_can_bind_rpc(0x000695DDu),
-          "NUSOUND SID 0x000695DD yields to AC5 native nusound_rpc");
+          "Mode 1: NUSNDSTR SID 0x000695DD yields to AC5 native nusound_rpc");
     CHECK(!ps2_iop_emu_can_bind_rpc(0x81000201u),
-          "NUSNDSTR SID 0x81000201 yields to AC5 native nusndstr_rpc");
+          "Mode 1: NUSOUND SID 0x81000201 yields to AC5 native nusndstr_rpc");
     CHECK(!ps2_iop_emu_can_bind_rpc(0x4E554649u),
-          "NUFILE SID 0x4E554649 yields to AC5 native nufile_rpc");
+          "Mode 1: NUFILE SID 0x4E554649 yields to AC5 native nufile_rpc");
+
+    ps2_iop_emu_set_enabled(2);
+    CHECK(!ps2_iop_emu_can_bind_rpc(0x80001300u),
+          "Mode 2: DBCMAN SID 0x80001300 still yields to host pad stack");
+    CHECK(!ps2_iop_emu_can_bind_rpc(0x80000400u),
+          "Mode 2: MCSERV SID 0x80000400 still yields to host memcard");
+    CHECK(!ps2_iop_emu_can_bind_rpc(0x046D046Du),
+          "Mode 2: LGDEV SID 0x046D046D still yields to host stub");
+    ps2_iop_emu_set_enabled(1);
 
     /* 6) HLE coexistence: AC5 custom SID still falls back cleanly to HLE */
     ps2_w32(recv, 0u);

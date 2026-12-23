@@ -10,21 +10,26 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace
 {
     constexpr uint32_t kSifRpcmNowait = 0x01u;
     constexpr size_t kAudioRingFrames = 16384u;
-    constexpr size_t kAudioPrebufferFrames = 1024u; /* ~21ms initial jitter cushion */
-    constexpr size_t kAudioHighWaterFrames = 4096u; /* ~85ms max backlog before trimming */
-    constexpr size_t kAudioTrimTargetFrames = 2048u;
+    constexpr size_t kAudioPrebufferFrames = 2048u; /* ~42ms initial jitter cushion */
+    constexpr size_t kAudioHighWaterFrames = 6144u; /* ~128ms max backlog before trimming */
+    constexpr size_t kAudioTrimTargetFrames = 3072u;
 
     struct OpenHostFile
     {
@@ -96,8 +101,16 @@ namespace
             m_discIsDir = false;
             if (!m_discPath.empty())
             {
-                std::error_code ec;
-                m_discIsDir = std::filesystem::is_directory(m_discPath, ec) && !ec;
+#ifdef _WIN32
+                /* Use ANSI Win32 API so non-UTF8 (e.g. GBK/CP936) Chinese paths
+                   passed via Windows argv never throw std::filesystem_error. */
+                const DWORD attr = GetFileAttributesA(m_discPath.c_str());
+                m_discIsDir = (attr != INVALID_FILE_ATTRIBUTES) &&
+                              ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+#else
+                struct stat st{};
+                m_discIsDir = (stat(m_discPath.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
+#endif
             }
         }
 
@@ -120,6 +133,17 @@ namespace
             m_audioEmptyRuns = 0;
             m_lastSampleL = 0;
             m_lastSampleR = 0;
+            m_audioProducedFrames = 0;
+            m_audioNonZeroFrames = 0;
+            m_audioPeak = 0;
+        }
+
+        void audioStats(uint64_t &produced, uint64_t &nonzero, int32_t &peak)
+        {
+            std::lock_guard<std::mutex> lock(m_audioMutex);
+            produced = m_audioProducedFrames;
+            nonzero = m_audioNonZeroFrames;
+            peak = m_audioPeak;
         }
 
         void setActiveGuestContext(ps2_ctx *ctx) { m_activeCtx = ctx; }
@@ -172,6 +196,15 @@ namespace
             }
             m_audioRead = (m_audioRead + avail) % kAudioRingFrames;
             m_audioCount -= avail;
+            for (uint32_t i = avail; i < frames && (m_lastSampleL || m_lastSampleR); ++i)
+            {
+                m_lastSampleL = static_cast<int16_t>((m_lastSampleL * 15) / 16);
+                m_lastSampleR = static_cast<int16_t>((m_lastSampleR * 15) / 16);
+                const int32_t l = static_cast<int32_t>(out[i * 2u + 0u]) + m_lastSampleL;
+                const int32_t r = static_cast<int32_t>(out[i * 2u + 1u]) + m_lastSampleR;
+                out[i * 2u + 0u] = static_cast<int16_t>(std::clamp<int32_t>(l, -32768, 32767));
+                out[i * 2u + 1u] = static_cast<int16_t>(std::clamp<int32_t>(r, -32768, 32767));
+            }
             return avail;
         }
 
@@ -295,10 +328,21 @@ namespace
                     --m_audioCount;
                 }
                 const size_t idx = m_audioWrite;
-                m_audioRing[idx * 2u + 0u] = samples[i * 2u + 0u];
-                m_audioRing[idx * 2u + 1u] = samples[i * 2u + 1u];
+                const int16_t sl = samples[i * 2u + 0u];
+                const int16_t sr = samples[i * 2u + 1u];
+                m_audioRing[idx * 2u + 0u] = sl;
+                m_audioRing[idx * 2u + 1u] = sr;
                 m_audioWrite = (m_audioWrite + 1u) % kAudioRingFrames;
                 ++m_audioCount;
+                ++m_audioProducedFrames;
+                if (sl != 0 || sr != 0)
+                {
+                    ++m_audioNonZeroFrames;
+                    const int32_t al = sl < 0 ? -static_cast<int32_t>(sl) : static_cast<int32_t>(sl);
+                    const int32_t ar = sr < 0 ? -static_cast<int32_t>(sr) : static_cast<int32_t>(sr);
+                    if (al > m_audioPeak) m_audioPeak = al;
+                    if (ar > m_audioPeak) m_audioPeak = ar;
+                }
             }
         }
 
@@ -461,6 +505,9 @@ namespace
         uint32_t m_audioEmptyRuns = 0u;
         int16_t m_lastSampleL = 0;
         int16_t m_lastSampleR = 0;
+        uint64_t m_audioProducedFrames = 0u;
+        uint64_t m_audioNonZeroFrames = 0u;
+        int32_t m_audioPeak = 0;
     };
 
     std::recursive_mutex g_iopMutex;
@@ -495,9 +542,10 @@ namespace
     }
 
     /* In mode 1 (hybrid), AC5 native HLE owns audio, file, CDVD, memcard, and pad.
-     * In mode 2 (full-accuracy ps2xIOP), ONLY memcard (MCSERV -> saves/card0.ps2)
-     * and pad (PADMAN -> host SDL input) stay host-owned; NUSOUND, NUSNDSTR,
-     * NUFILE, LIBSD, and CDVD all run inside ps2xIOP's R3000A + SPU2 emulator. */
+     * In mode 2 (full-accuracy ps2xIOP), ONLY host-peripheral services stay host-owned:
+     * memcard (MCSERV -> saves/card0.ps2), pad/SIO2 (PADMAN/DBCMAN/DEV -> SDL input),
+     * and USB flightstick/wheel (USBD/FS2/LGDEV -> no OHCI hardware in ps2xIOP).
+     * LIBSD, NUSOUND, NUFILE, NUSNDSTR, and CDVD all run inside ps2xIOP's R3000A + SPU2. */
     bool isHostOwnedRpcSid(uint32_t sid, int mode)
     {
         switch (sid)
@@ -506,13 +554,16 @@ namespace
         case 0x80000101u:
         case 0x8000010Fu:
         case 0x8000011Fu:
+        case 0x80000210u: /* DEV (DualShock2 / DBC report -> host SDL input) */
         case 0x80000400u: /* MCSERV -> AC5 native ps2_memcard_rpc */
         case 0x80000480u: /* MCSERV DEV9 */
+        case 0x80001300u: /* DBCMAN (SIO2/DualShock2 stack -> host SDL input) */
+        case 0x8000131Bu:
+        case 0x8000131Cu:
+        case 0x046D046Du: /* LGDEV (USB wheel/joystick -> host stub) */
             return true;
-        case 0x000695DDu: /* NUSOUND -> AC5 native nusound_rpc (mode 1 only) */
-        case 0x046D046Du: /* LGDEV */
+        case 0x000695DDu: /* NUSNDSTR -> AC5 native nusound_rpc (mode 1 only) */
         case 0x4E554649u: /* NUFILE -> AC5 native nufile_rpc (mode 1 only) */
-        case 0x80000210u: /* DEV */
         case 0x80000592u: /* CDVD -> AC5 native ps2_hle_cdvd (mode 1 only) */
         case 0x80000593u:
         case 0x80000595u:
@@ -521,7 +572,7 @@ namespace
         case 0x8000059Cu:
         case 0x80000701u: /* LIBSD / SDRDRV (mode 1 only) */
         case 0x80000704u:
-        case 0x81000201u: /* NUSNDSTR -> AC5 native nusndstr_rpc (mode 1 only) */
+        case 0x81000201u: /* NUSOUND -> AC5 native nusndstr_rpc (mode 1 only) */
             return mode < 2;
         default:
             return false;
@@ -561,6 +612,8 @@ namespace
         static constexpr std::string_view kAlwaysOwned[] = {
             "mcman", "xmcman", "mcserv", "xmcserv",
             "padman", "xpadman", "sio2man", "xsio2man",
+            "sio2d", "ds2u", "dbcman",
+            "usbd", "fs2", "lgdev",
         };
         for (std::string_view owned : kAlwaysOwned)
         {
@@ -741,6 +794,8 @@ int ps2_iop_emu_load_module(const char *path, const void *args, u32 arg_size,
         if (!res.handled || res.moduleId < 0)
             return 0;
         g_modLoaded++;
+        /* Let newly spawned module threads finish init & sceSifRegisterRpc before EE binds. */
+        g_iop->runEeCycles(262144ull);
         if (out_id) *out_id = res.moduleId;
         if (out_res) *out_res = res.startResult;
         ps2_log("iop-emu: loaded IRX '%s' -> id=%d res=%d", path, res.moduleId, res.startResult);
@@ -778,6 +833,8 @@ int ps2_iop_emu_load_module_buf(u32 guest_addr, const void *args, u32 arg_size,
         if (!res.handled || res.moduleId < 0)
             return 0;
         g_modLoaded++;
+        /* Let newly spawned module threads finish init & sceSifRegisterRpc before EE binds. */
+        g_iop->runEeCycles(262144ull);
         if (out_id) *out_id = res.moduleId;
         if (out_res) *out_res = res.startResult;
         ps2_log("iop-emu: loaded IRX buffer @%08X -> id=%d res=%d",
@@ -1034,14 +1091,20 @@ void ps2_iop_emu_report(void)
         if (!g_iop || !ps2_iop_emu_enabled())
             return;
         const auto snap = g_iop->debugSnapshot();
-        ps2_log("iop-emu: cycles=%llu insns=%llu modules=%u threads=%u rpc_servers=%u (loads=%llu rpcs=%llu)",
+        uint64_t audFrames = 0, audNz = 0;
+        int32_t audPeak = 0;
+        if (g_host) g_host->audioStats(audFrames, audNz, audPeak);
+        ps2_log("iop-emu: cycles=%llu insns=%llu modules=%u threads=%u rpc_servers=%u (loads=%llu rpcs=%llu) spu2=%llu/%llu frames peak=%d",
                 static_cast<unsigned long long>(snap.emulatorCycles),
                 static_cast<unsigned long long>(snap.emulatorInstructions),
                 snap.emulatorLoadedModules,
                 snap.emulatorThreads,
                 snap.emulatorRpcServers,
                 static_cast<unsigned long long>(g_modLoaded),
-                static_cast<unsigned long long>(g_rpcHandled));
+                static_cast<unsigned long long>(g_rpcHandled),
+                static_cast<unsigned long long>(audNz),
+                static_cast<unsigned long long>(audFrames),
+                audPeak);
     }
     catch (...)
     {

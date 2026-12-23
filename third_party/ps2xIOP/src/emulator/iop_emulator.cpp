@@ -124,6 +124,10 @@ namespace ps2x::iop::detail
             attachMemoryCard();
             kernel.reset();
             modules.clear();
+            vplSizes.clear();
+            nextVplId = 1u;
+            fplSpecs.clear();
+            nextFplId = 1u;
             imports.reset();
             rpc.reset();
             cdvd.reset();
@@ -308,6 +312,121 @@ namespace ps2x::iop::detail
                 return kernel.dispatchEventImport(call.ordinal, cpu)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
+            }
+            if (iequals(call.library, "thvpool"))
+            {
+                switch (call.ordinal)
+                {
+                case 4: // CreateVpl(iop_vpl_param *param)
+                {
+                    const uint32_t id = nextVplId++;
+                    uint32_t poolSize = 0u;
+                    if (a0 != 0u)
+                        poolSize = memory.read32(a0 + 8u);
+                    vplSizes[id] = poolSize;
+                    setV0(id);
+                    return ImportDisposition::Handled;
+                }
+                case 5: // DeleteVpl(int vplid)
+                    vplSizes.erase(a0);
+                    setV0(0u);
+                    return ImportDisposition::Handled;
+                case 6: // AllocateVpl(int vplid, int size)
+                case 7: // pAllocateVpl(int vplid, int size)
+                case 8: // ipAllocateVpl(int vplid, int size)
+                {
+                    const uint32_t sz = cpu.gpr[5];
+                    setV0(sz != 0u ? memory.allocate(sz, 16u) : 0u);
+                    return ImportDisposition::Handled;
+                }
+                case 9:  // FreeVpl(int vplid, void *block)
+                case 10: // iFreeVpl(int vplid, void *block)
+                {
+                    const uint32_t blk = cpu.gpr[5];
+                    setV0((blk == 0u || memory.freeAllocation(blk)) ? 0u : static_cast<uint32_t>(-1));
+                    return ImportDisposition::Handled;
+                }
+                case 11: // ReferVplStatus(int vplid, iop_vpl_info_t *info)
+                case 12: // iReferVplStatus(int vplid, iop_vpl_info_t *info)
+                {
+                    const uint32_t info = cpu.gpr[5];
+                    const auto it = vplSizes.find(a0);
+                    if (info != 0u && it != vplSizes.end())
+                    {
+                        (void)memory.zeroRam(info, 24u);
+                        memory.write32(info + 8u, it->second);
+                        memory.write32(info + 12u, memory.maxFreeMemory());
+                        setV0(0u);
+                    }
+                    else
+                    {
+                        setV0(static_cast<uint32_t>(-404)); // KE_UNKNOWN_VPLID
+                    }
+                    return ImportDisposition::Handled;
+                }
+                default:
+                    return ImportDisposition::Missing;
+                }
+            }
+            if (iequals(call.library, "thfpool"))
+            {
+                switch (call.ordinal)
+                {
+                case 4: // CreateFpl(iop_fpl_param *param)
+                {
+                    const uint32_t id = nextFplId++;
+                    uint32_t blockSize = 64u, blocks = 1u;
+                    if (a0 != 0u)
+                    {
+                        blockSize = std::max<uint32_t>(memory.read32(a0 + 8u), 4u);
+                        blocks = std::max<uint32_t>(memory.read32(a0 + 12u), 1u);
+                    }
+                    fplSpecs[id] = {blockSize, blocks};
+                    setV0(id);
+                    return ImportDisposition::Handled;
+                }
+                case 5: // DeleteFpl(int fplid)
+                    fplSpecs.erase(a0);
+                    setV0(0u);
+                    return ImportDisposition::Handled;
+                case 6: // AllocateFpl(int fplid)
+                case 7: // pAllocateFpl(int fplid)
+                case 8: // ipAllocateFpl(int fplid)
+                {
+                    const auto it = fplSpecs.find(a0);
+                    const uint32_t sz = (it != fplSpecs.end()) ? it->second.first : 64u;
+                    setV0(memory.allocate(sz, 16u));
+                    return ImportDisposition::Handled;
+                }
+                case 9:  // FreeFpl(int fplid, void *block)
+                case 10: // iFreeFpl(int fplid, void *block)
+                {
+                    const uint32_t blk = cpu.gpr[5];
+                    setV0((blk == 0u || memory.freeAllocation(blk)) ? 0u : static_cast<uint32_t>(-1));
+                    return ImportDisposition::Handled;
+                }
+                case 11: // ReferFplStatus(int fplid, iop_fpl_info_t *info)
+                case 12: // iReferFplStatus(int fplid, iop_fpl_info_t *info)
+                {
+                    const uint32_t info = cpu.gpr[5];
+                    const auto it = fplSpecs.find(a0);
+                    if (info != 0u && it != fplSpecs.end())
+                    {
+                        (void)memory.zeroRam(info, 28u);
+                        memory.write32(info + 8u, it->second.first);
+                        memory.write32(info + 12u, it->second.second);
+                        memory.write32(info + 16u, it->second.second);
+                        setV0(0u);
+                    }
+                    else
+                    {
+                        setV0(static_cast<uint32_t>(-403)); // KE_UNKNOWN_FPLID
+                    }
+                    return ImportDisposition::Handled;
+                }
+                default:
+                    return ImportDisposition::Missing;
+                }
             }
             if (iequals(call.library, "sifcmd"))
             {
@@ -870,6 +989,10 @@ namespace ps2x::iop::detail
         IopImportRegistry imports;
         IopLoadcore loadcore;
         std::map<int, Module> modules;
+        std::map<uint32_t, uint32_t> vplSizes;
+        uint32_t nextVplId = 1u;
+        std::map<uint32_t, std::pair<uint32_t, uint32_t>> fplSpecs;
+        uint32_t nextFplId = 1u;
         std::map<int, uint64_t> pendingDmaInterrupts;
         // Never later than the earliest entry above, so the per-instruction check can skip the map walk.
         uint64_t earliestDmaInterrupt = UINT64_MAX;

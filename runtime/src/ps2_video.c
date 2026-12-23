@@ -3129,7 +3129,7 @@ static void ov_scan(void) {
     }
 }
 
-static void ov_add(const vk_draw *d) {
+static void ov_add(const vk_draw *d, float y_shift) {
     ov_list *l = &ov_lists[ov_accum];
     if (l->nd >= OV_MAX_DRAWS || l->nv + d->count > OV_MAX_VERTS) {
         l->overflow = 1;
@@ -3137,6 +3137,13 @@ static void ov_add(const vk_draw *d) {
     }
     l->d[l->nd] = *d;
     l->d[l->nd].first = l->nv;
+    if (y_shift != 0.0f) {
+        s32 dy = (s32)floorf(y_shift);
+        l->d[l->nd].scissor[2] += dy;
+        l->d[l->nd].scissor[3] += dy;
+        if (l->d[l->nd].scissor[2] < 0) l->d[l->nd].scissor[2] = 0;
+        if (l->d[l->nd].scissor[3] < 0) l->d[l->nd].scissor[3] = 0;
+    }
     if (d->native == PS2_VK_NATIVE_MESH) {
         for (u32 k = 0; k < d->count; k++) {
             const u8 *r = screen_mesh_rec(d, k);
@@ -3146,7 +3153,7 @@ static void ov_add(const vk_draw *d) {
             if (!r) { l->overflow = 1; return; }
             memcpy(p, r, 16); memcpy(nrm, r + 16, 16);
             memcpy(c, r + 32, 16); memcpy(uv, r + 48, 16);
-            v->x = p[0]; v->y = p[1]; v->z = p[2];
+            v->x = p[0]; v->y = p[1] + y_shift; v->z = p[2];
             v->r = (float)c[0]; v->g = (float)c[1]; v->b = (float)c[2]; v->a = (float)c[3];
             v->s = uv[0]; v->t = uv[1]; v->q = uv[2]; v->fog = uv[3];
             v->round_uv = (u32)nrm[0];
@@ -3155,6 +3162,10 @@ static void ov_add(const vk_draw *d) {
         l->d[l->nd].mcull = 0;
     } else {
         memcpy(l->v + l->nv, rep_verts + d->first, sizeof(ps2_vk_vertex) * d->count);
+        if (y_shift != 0.0f) {
+            for (u32 k = 0; k < d->count; k++)
+                l->v[l->nv + k].y += y_shift;
+        }
     }
     l->nv += d->count;
     l->nd++;
@@ -3509,6 +3520,34 @@ static int is_movie_strip(const vk_draw *d) {
         && ((d->frag_flags >> 19) & 1u) != 0u;
 }
 
+/* Detect textured subtitle glyph draws placed in the bottom 4:3 letterbox bar
+ * during a zoomed 16:9 story FMV (excludes untextured black-bar clear quads). */
+static int is_fmv_subtitle_draw(const vk_draw *d, float ph) {
+    float dy0 = 1e9f, dy1 = -1e9f;
+    if (d->rt != present_rt || is_movie_strip(d) || d->count == 0u)
+        return 0;
+    if (d->tex == 0xFFFF || d->tex_rt)
+        return 0;
+    if (d->native == PS2_VK_NATIVE_MESH) {
+        if (!screen_mesh_rec(d, 0)) return 0;
+        for (u32 k = 0; k < d->count; k++) {
+            const u8 *r = screen_mesh_rec(d, k);
+            float y;
+            if (!r) break;
+            memcpy(&y, r + 4, 4);
+            if (y < dy0) dy0 = y;
+            if (y > dy1) dy1 = y;
+        }
+    } else if (rep_verts) {
+        for (u32 k = 0; k < d->count; k++) {
+            float y = rep_verts[d->first + k].y;
+            if (y < dy0) dy0 = y;
+            if (y > dy1) dy1 = y;
+        }
+    }
+    return dy1 > dy0 && dy0 >= ph * 0.78f && (dy1 - dy0) <= ph * 0.25f;
+}
+
 static int   fmv_crop_active;
 static float fmv_crop_y0;
 static float fmv_crop_h;
@@ -3590,6 +3629,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
     u32 hdfmv_last_strip = 0;
     u32 hdfmv_vfirst = 0;
     s32 hdfmv_sc[4] = { 0x7FFFFFFF, -0x7FFFFFFF, 0x7FFFFFFF, -0x7FFFFFFF };
+    float sub_shift_y = 0.0f;
+    float sub_ph = present_h > 0 ? (float)present_h : 448.0f;
     {
         static int movie_strip_hold = 0;
         static int csc_active_hold = 0;
@@ -3722,7 +3763,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
         }
 
         {
-            float ph = present_h > 0 ? (float)present_h : 448.0f;
+            float ph = sub_ph;
             fmv_crop_active = ps2_aspect_compute_crop(
                 effective_aspect_mode(), ps2_aspect_is_combat(),
                 ps2_aspect_is_story_fmv(), hdfmv_hold > 0,
@@ -3734,6 +3775,13 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                         "(crop y=%.1f..%.1f of %.0f, hdfmv=%d)",
                         fmv_crop_active ? "on" : "off",
                         fmv_crop_y0, fmv_crop_y0 + fmv_crop_h, ph, hdfmv_hold > 0);
+            }
+            if (fmv_crop_active) {
+                /* Fixed, jitter-free lift so PS2 bottom-bar subtitles (y=391..438 on 448p)
+                 * stay cleanly inside the 16:9 crop (y=56..392) for both 1- and 2-line text. */
+                float crop_y1 = fmv_crop_y0 + fmv_crop_h;
+                sub_shift_y = -((ph - crop_y1) - 4.0f);
+                if (sub_shift_y > 0.0f) sub_shift_y = 0.0f;
             }
         }
 
@@ -3766,6 +3814,27 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             qv[4] = base; qv[4].x = vx1; qv[4].y = vy1; qv[4].s = u1; qv[4].t = v1;
             qv[5] = base; qv[5].x = vx0; qv[5].y = vy1; qv[5].s = u0; qv[5].t = v1;
             hdfmv_vfirst = rep_nverts;
+        }
+        if (sub_shift_y < 0.0f) {
+            for (i = 0; i < rep_ndraws; i++) {
+                const vk_draw *d = &rep_draws[i];
+                if (!is_fmv_subtitle_draw(d, sub_ph)) continue;
+                if (d->native == PS2_VK_NATIVE_MESH) {
+                    u8 *mv = (u8 *)fr->mvptr;
+                    for (u32 k = 0; k < d->count; k++) {
+                        u32 ix = rep_mesh->idx[d->first + k] + d->mvbase;
+                        float y;
+                        if (ix >= rep_mesh->nrecs) break;
+                        memcpy(&y, rep_mesh->recs + (size_t)ix * MESH_REC_BYTES + 4, 4);
+                        y += sub_shift_y;
+                        memcpy(mv + (size_t)ix * MESH_REC_BYTES + 4, &y, 4);
+                    }
+                } else if (rep_verts) {
+                    ps2_vk_vertex *vp_dst = (ps2_vk_vertex *)fr->vptr;
+                    for (u32 k = 0; k < d->count; k++)
+                        vp_dst[d->first + k].y = rep_verts[d->first + k].y + sub_shift_y;
+                }
+            }
         }
     }
     for (i = 0; i < rep_ndraws; i++) {
@@ -3896,7 +3965,9 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
 
         if (ov_on > 0) {
             if (ov_eligible[i]) {
-                ov_add(d);
+                float ov_dy = (sub_shift_y < 0.0f && is_fmv_subtitle_draw(d, sub_ph))
+                            ? sub_shift_y : 0.0f;
+                ov_add(d, ov_dy);
                 dkey &= ~(1u << 3);
                 if (!((dkey >> 4) & 1u) && !((dkey >> 2) & 1u)) continue;
             }
@@ -4016,6 +4087,13 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             s32 x0 = d->scissor[0] < 0 ? 0 : d->scissor[0];
             s32 y0 = d->scissor[2] < 0 ? 0 : d->scissor[2];
             s32 x1 = d->scissor[1] + 1, y1 = d->scissor[3] + 1;
+            if (sub_shift_y < 0.0f && is_fmv_subtitle_draw(d, sub_ph)) {
+                s32 dy = (s32)floorf(sub_shift_y);
+                y0 += dy;
+                y1 += dy;
+                if (y0 < 0) y0 = 0;
+                if (y1 < 0) y1 = 0;
+            }
             if (x0 > (s32)rt_w - 1) x0 = (s32)rt_w - 1;
             if (y0 > (s32)rt_h - 1) y0 = (s32)rt_h - 1;
             if (x1 > (s32)rt_w) x1 = (s32)rt_w;

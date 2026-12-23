@@ -65,6 +65,48 @@ int main(void) {
     CHECK(feq(ps2_aspect_compute_src(PS2_ASPECT_STRETCH, 0, 0.0f, A219, 0, 0), A219),
           "Stretch should return dst_aspect");
 
+    /* 1b. ps2_aspect_compute_crop: true 16:9 letterbox zoom without horizontal stretching */
+    {
+        float y0 = 0.0f, h = 0.0f;
+        /* Native PS2 448p full-height strips with baked letterbox bars */
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 0, 448.0f, 0.0f, 448.0f, &y0, &h) == 1,
+              "PS4 native story FMV should enable vertical crop");
+        CHECK(feq(y0, 56.0f) && feq(h, 336.0f),
+              "448p native story FMV should crop to y=56..392 (got y0=%.2f h=%.2f)", y0, h);
+        /* Verify pixel aspect ratio invariance: PAR_16_9(640x336) == PAR_4_3(640x448) */
+        {
+            float par_43 = A43 / (640.0f / 448.0f);
+            float par_169 = A169 / (640.0f / h);
+            CHECK(feq(par_43, par_169),
+                  "Cropped 16:9 story FMV must preserve exact native PAR (%.5f vs %.5f)", par_43, par_169);
+        }
+        /* Native PS2 448p off-center letterboxed strips (e.g. y=40..376 -> center 208) */
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 0, 448.0f, 40.0f, 376.0f, &y0, &h) == 1,
+              "Letterboxed strips should enable vertical crop");
+        CHECK(feq(y0, 40.0f) && feq(h, 336.0f),
+              "Off-center letterboxed strips should center crop on strip midpoint (got y0=%.2f h=%.2f)", y0, h);
+        /* PAL 512p native story FMV -> y=64..448 (h=384) */
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 0, 512.0f, 0.0f, 512.0f, &y0, &h) == 1,
+              "PAL 512p story FMV should enable vertical crop");
+        CHECK(feq(y0, 64.0f) && feq(h, 384.0f),
+              "PAL 512p story FMV should crop to y=64..448 (got y0=%.2f h=%.2f)", y0, h);
+        /* Full-height 16:9 HD MP4 replacement should NOT be cropped */
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 1, 448.0f, 0.0f, 448.0f, &y0, &h) == 0,
+              "Full-height HD MP4 story FMV must not crop top/bottom");
+        CHECK(feq(y0, 0.0f) && feq(h, 448.0f), "Full-height HD MP4 should use full height");
+        /* Letterboxed HD MP4 quad (56..392) SHOULD crop to 56..392 */
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 1, 448.0f, 56.0f, 392.0f, &y0, &h) == 1,
+              "Letterboxed HD MP4 quad should crop to active 16:9 strip band");
+        CHECK(feq(y0, 56.0f) && feq(h, 336.0f), "Letterboxed HD MP4 crop should match 56..392");
+        /* Combat, briefing FMV, menus, and non-PS4 modes must NOT crop */
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 1, 0, 0, 448.0f, 0.0f, 448.0f, &y0, &h) == 0,
+              "Combat must not apply FMV vertical crop");
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 0, 0, 448.0f, 0.0f, 448.0f, &y0, &h) == 0,
+              "Menus/briefing must not apply FMV vertical crop");
+        CHECK(ps2_aspect_compute_crop(PS2_ASPECT_16_9, 0, 1, 0, 448.0f, 0.0f, 448.0f, &y0, &h) == 0,
+              "Forced 16:9 mode must not apply PS4 FMV crop");
+    }
+
     /* 2. Dynamic 3D widescreen projection patching & 4-field combat hold decay (JP addresses) */
     const u32 ws_addr_jp[2] = { 0x00440BA8u, 0x00440BACu };
     const u32 ws_orig[2]    = { 0x440315C2u, 0x441013D7u };

@@ -98,6 +98,10 @@ int   ps2_aspect_is_story_fmv(void);
 int   ps2_aspect_effective_widescreen(void);
 float ps2_aspect_compute_src(int mode, int widescreen, float custom_aspect,
                              float dst_aspect, int in_combat, int in_story_fmv);
+int   ps2_aspect_compute_crop(int mode, int in_combat, int in_story_fmv,
+                              int hdfmv_active, float present_h,
+                              float strip_y0, float strip_y1,
+                              float *out_y0, float *out_h);
 
 float ps2_pad_axis_value(int raw, int positive);
 void  ps2_pad_stick(float deadzone, float axis_scale, int invert, const float v[4],

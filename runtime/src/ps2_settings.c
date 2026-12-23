@@ -491,6 +491,36 @@ float ps2_aspect_compute_src(int mode, int widescreen, float custom_aspect,
     }
 }
 
+/* Compute vertical source crop [out_y0, out_y0 + out_h] inside [0, present_h]
+ * for PS4 Dynamic story FMVs so 16:9 letterboxed PS2 FMVs fill a 16:9 screen
+ * at exact native pixel aspect ratio (PAR = 4/3 / (W/H)) instead of being
+ * horizontally stretched by 4/3x. Returns 1 when vertical crop is active. */
+int ps2_aspect_compute_crop(int mode, int in_combat, int in_story_fmv,
+                            int hdfmv_active, float present_h,
+                            float strip_y0, float strip_y1,
+                            float *out_y0, float *out_h) {
+    float ph = present_h > 0.0f ? present_h : 448.0f;
+    float bh = (strip_y1 > strip_y0) ? (strip_y1 - strip_y0) : ph;
+    if (out_y0) *out_y0 = 0.0f;
+    if (out_h)  *out_h  = ph;
+    if (mode != PS2_ASPECT_PS4 || in_combat || !in_story_fmv)
+        return 0;
+    /* Full-height 16:9 HD MP4 replacement already has no baked letterbox bars. */
+    if (hdfmv_active && bh > ph * 0.85f)
+        return 0;
+    /* Exact 16:9 height within a 4:3 framebuffer: (4/3) / (16/9) = 3/4 = 0.75. */
+    float crop_h = ph * 0.75f;
+    float cy = (strip_y1 > strip_y0 && bh < ph * 0.90f)
+               ? 0.5f * (strip_y0 + strip_y1)
+               : 0.5f * ph;
+    float y0 = cy - 0.5f * crop_h;
+    if (y0 < 0.0f) y0 = 0.0f;
+    if (y0 + crop_h > ph) y0 = ph - crop_h;
+    if (out_y0) *out_y0 = y0;
+    if (out_h)  *out_h  = crop_h;
+    return 1;
+}
+
 void ps2_settings_apply_game_patches(void) {
     static int logged = -1;
     const u32 *ws_addr = ac5_is_jp() ? ws_addr_jp : ws_addr_us;

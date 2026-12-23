@@ -3509,7 +3509,11 @@ static int is_movie_strip(const vk_draw *d) {
         && ((d->frag_flags >> 19) & 1u) != 0u;
 }
 
-static float effective_display_aspect(float aspect_dst) {
+static int   fmv_crop_active;
+static float fmv_crop_y0;
+static float fmv_crop_h;
+
+static float effective_aspect_env(int *out_ps4_env) {
     static float override_a = -1.0f;
     static int override_ps4 = 0;
     if (override_a < 0.0f) {
@@ -3524,9 +3528,23 @@ static float effective_display_aspect(float aspect_dst) {
                 ps2_log("present: display aspect forced to %.4f", override_a);
         }
     }
-    if (override_a > 0.0f) return override_a;
+    if (out_ps4_env) *out_ps4_env = override_ps4;
+    return override_a;
+}
+
+static int effective_aspect_mode(void) {
+    int ps4_env = 0;
+    float oa = effective_aspect_env(&ps4_env);
+    if (oa > 0.0f) return -1;
+    return ps4_env ? PS2_ASPECT_PS4 : ps2_cfg.aspect;
+}
+
+static float effective_display_aspect(float aspect_dst) {
+    int ps4_env = 0;
+    float oa = effective_aspect_env(&ps4_env);
+    if (oa > 0.0f) return oa;
     return ps2_aspect_compute_src(
-        override_ps4 ? PS2_ASPECT_PS4 : ps2_cfg.aspect,
+        ps4_env ? PS2_ASPECT_PS4 : ps2_cfg.aspect,
         ps2_cfg.widescreen, ps2_cfg.aspect_custom,
         aspect_dst, ps2_aspect_is_combat(), ps2_aspect_is_story_fmv());
 }
@@ -3572,8 +3590,11 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
     u32 hdfmv_last_strip = 0;
     u32 hdfmv_vfirst = 0;
     s32 hdfmv_sc[4] = { 0x7FFFFFFF, -0x7FFFFFFF, 0x7FFFFFFF, -0x7FFFFFFF };
+    float sub_shift_y = 0.0f;
     {
         static int movie_strip_hold = 0;
+        static float last_strip_y0 = 0.0f, last_strip_y1 = 0.0f;
+        static int logged_crop = -1;
         u32 n_strips = 0;
         float vx0 = 1e9f, vy0 = 1e9f, vx1 = -1e9f, vy1 = -1e9f, vz = 0.0f;
         float vr = 128.0f, vg = 128.0f, vb_c = 128.0f, va = 128.0f;
@@ -3583,7 +3604,6 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             const vk_draw *d = &rep_draws[i];
             if (!is_movie_strip(d)) continue;
             n_strips++;
-            if (!want_hdfmv) continue;
             hdfmv_last_strip = i;
             if (d->scissor[0] < hdfmv_sc[0]) hdfmv_sc[0] = d->scissor[0];
             if (d->scissor[1] > hdfmv_sc[1]) hdfmv_sc[1] = d->scissor[1];
@@ -3623,89 +3643,190 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 }
             }
         }
-        if (n_strips >= 16u) movie_strip_hold = 6;
-        else if (movie_strip_hold > 0) movie_strip_hold--;
+        if (n_strips >= 16u) {
+            movie_strip_hold = 6;
+            if (vy1 > vy0) { last_strip_y0 = vy0; last_strip_y1 = vy1; }
+        } else if (movie_strip_hold > 0) {
+            movie_strip_hold--;
+            if (movie_strip_hold == 0) last_strip_y0 = last_strip_y1 = 0.0f;
+        }
         ps2_aspect_note_story_fmv(movie_strip_hold > 0 && ps2_hdfmv_last_movie_is_story());
+        u32 hdfmv_fw = 0, hdfmv_fh = 0;
         if (want_hdfmv) {
-        ps2_hdfmv_frame_tick(n_strips >= 16u);
-        if (n_strips >= 16u && (vx1 - vx0) >= 320.0f && (vy1 - vy0) >= 160.0f
-            && rep_nverts + 6u <= VK_MAX_VERTS) {
-            const u8 *bgra = NULL;
-            u32 fw = 0, fh = 0, fgen = 0;
-            if (ps2_hdfmv_acquire_frame(&bgra, &fw, &fh, &fgen)) {
-                size_t bytes = (size_t)fw * fh * 4u;
-                int ok = (hdfmv_ensure_image(fw, fh) == 0);
-                if (ok && hdfmv_uploaded_gen != fgen) {
-                    if (fr->soff + bytes <= (16u << 20)) {
-                        VkBufferImageCopy region;
-                        memcpy((u8 *)fr->sptr + fr->soff, bgra, bytes);
-                        barrier(cmd, hdfmv_img, VK_IMAGE_ASPECT_COLOR_BIT,
-                                hdfmv_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                hdfmv_layout == VK_IMAGE_LAYOUT_UNDEFINED
-                                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
-                                    : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                hdfmv_layout == VK_IMAGE_LAYOUT_UNDEFINED
-                                    ? 0 : VK_ACCESS_2_SHADER_READ_BIT,
-                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                        memset(&region, 0, sizeof region);
-                        region.bufferOffset = fr->soff;
-                        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                        region.imageSubresource.layerCount = 1;
-                        region.imageExtent.width = fw;
-                        region.imageExtent.height = fh;
-                        region.imageExtent.depth = 1;
-                        vkCmdCopyBufferToImage(cmd, fr->sbuf, hdfmv_img,
-                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                               1, &region);
-                        fr->soff += (bytes + 255u) & ~(size_t)255u;
-                        barrier(cmd, hdfmv_img, VK_IMAGE_ASPECT_COLOR_BIT,
-                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                VK_ACCESS_2_SHADER_READ_BIT);
-                        hdfmv_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                        hdfmv_uploaded_gen = fgen;
-                    } else {
-                        ok = 0;
+            ps2_hdfmv_frame_tick(n_strips >= 16u);
+            if (n_strips >= 16u && (vx1 - vx0) >= 320.0f && (vy1 - vy0) >= 160.0f
+                && rep_nverts + 6u <= VK_MAX_VERTS) {
+                const u8 *bgra = NULL;
+                u32 fw = 0, fh = 0, fgen = 0;
+                if (ps2_hdfmv_acquire_frame(&bgra, &fw, &fh, &fgen)) {
+                    size_t bytes = (size_t)fw * fh * 4u;
+                    int ok = (hdfmv_ensure_image(fw, fh) == 0);
+                    if (ok && hdfmv_uploaded_gen != fgen) {
+                        if (fr->soff + bytes <= (16u << 20)) {
+                            VkBufferImageCopy region;
+                            memcpy((u8 *)fr->sptr + fr->soff, bgra, bytes);
+                            barrier(cmd, hdfmv_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                    hdfmv_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    hdfmv_layout == VK_IMAGE_LAYOUT_UNDEFINED
+                                        ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                        : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                    hdfmv_layout == VK_IMAGE_LAYOUT_UNDEFINED
+                                        ? 0 : VK_ACCESS_2_SHADER_READ_BIT,
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                            memset(&region, 0, sizeof region);
+                            region.bufferOffset = fr->soff;
+                            region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                            region.imageSubresource.layerCount = 1;
+                            region.imageExtent.width = fw;
+                            region.imageExtent.height = fh;
+                            region.imageExtent.depth = 1;
+                            vkCmdCopyBufferToImage(cmd, fr->sbuf, hdfmv_img,
+                                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                   1, &region);
+                            fr->soff += (bytes + 255u) & ~(size_t)255u;
+                            barrier(cmd, hdfmv_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                    hdfmv_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                    VK_ACCESS_2_SHADER_READ_BIT);
+                            hdfmv_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            hdfmv_uploaded_gen = fgen;
+                        } else {
+                            ok = 0;
+                        }
                     }
-                }
-                ps2_hdfmv_release_frame();
-                if (ok && hdfmv_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                    float bw = vx1 - vx0, bh = vy1 - vy0;
-                    float fb_a = (present_w > 0 && present_h > 0)
-                                 ? ((float)present_w / (float)present_h)
-                                 : (640.0f / 448.0f);
-                    float dst_a = (swap_extent.height > 0)
-                                  ? ((float)swap_extent.width / (float)swap_extent.height)
-                                  : (16.0f / 9.0f);
-                    float disp_a = effective_display_aspect(dst_a);
-                    float phys_bw = bw * (disp_a / fb_a);
-                    float sc_x = (float)fw / phys_bw, sc_y = (float)fh / bh;
-                    float sc = sc_x < sc_y ? sc_x : sc_y;
-                    float aw = phys_bw * sc, ah = bh * sc;
-                    float u0 = ((float)fw - aw) * 0.5f / (float)fw;
-                    float v0 = ((float)fh - ah) * 0.5f / (float)fh;
-                    float u1 = 1.0f - u0, v1 = 1.0f - v0;
-                    ps2_vk_vertex *qv = (ps2_vk_vertex *)fr->vptr + rep_nverts;
-                    ps2_vk_vertex base;
-                    memset(&base, 0, sizeof base);
-                    base.z = vz;
-                    base.r = vr; base.g = vg; base.b = vb_c; base.a = va;
-                    base.q = 1.0f;
-                    qv[0] = base; qv[0].x = vx0; qv[0].y = vy0; qv[0].s = u0; qv[0].t = v0;
-                    qv[1] = base; qv[1].x = vx1; qv[1].y = vy0; qv[1].s = u1; qv[1].t = v0;
-                    qv[2] = base; qv[2].x = vx1; qv[2].y = vy1; qv[2].s = u1; qv[2].t = v1;
-                    qv[3] = base; qv[3].x = vx0; qv[3].y = vy0; qv[3].s = u0; qv[3].t = v0;
-                    qv[4] = base; qv[4].x = vx1; qv[4].y = vy1; qv[4].s = u1; qv[4].t = v1;
-                    qv[5] = base; qv[5].x = vx0; qv[5].y = vy1; qv[5].s = u0; qv[5].t = v1;
-                    hdfmv_vfirst = rep_nverts;
-                    hdfmv_active = 1;
+                    ps2_hdfmv_release_frame();
+                    if (ok && hdfmv_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                        hdfmv_active = 1;
+                        hdfmv_fw = fw;
+                        hdfmv_fh = fh;
+                    }
                 }
             }
         }
+
+        {
+            float ph = present_h > 0 ? (float)present_h : 448.0f;
+            fmv_crop_active = ps2_aspect_compute_crop(
+                effective_aspect_mode(), ps2_aspect_is_combat(),
+                ps2_aspect_is_story_fmv(), hdfmv_active,
+                ph, last_strip_y0, last_strip_y1,
+                &fmv_crop_y0, &fmv_crop_h);
+            if (logged_crop != fmv_crop_active) {
+                logged_crop = fmv_crop_active;
+                ps2_log("present: PS4 story FMV 16:9 letterbox zoom %s "
+                        "(strips y=%.1f..%.1f, crop y=%.1f..%.1f of %.0f, hdfmv=%d)",
+                        fmv_crop_active ? "on" : "off",
+                        last_strip_y0, last_strip_y1,
+                        fmv_crop_y0, fmv_crop_y0 + fmv_crop_h, ph, hdfmv_active);
+            }
+        }
+
+        if (hdfmv_active) {
+            float bw = vx1 - vx0, bh = vy1 - vy0;
+            float eff_h = fmv_crop_active ? fmv_crop_h
+                        : (present_h > 0 ? (float)present_h : 448.0f);
+            float fb_a = (present_w > 0 ? (float)present_w : 640.0f) / eff_h;
+            float dst_a = (swap_extent.height > 0)
+                          ? ((float)swap_extent.width / (float)swap_extent.height)
+                          : (16.0f / 9.0f);
+            float disp_a = effective_display_aspect(dst_a);
+            float phys_bw = bw * (disp_a / fb_a);
+            float sc_x = (float)hdfmv_fw / phys_bw, sc_y = (float)hdfmv_fh / bh;
+            float sc = sc_x < sc_y ? sc_x : sc_y;
+            float aw = phys_bw * sc, ah = bh * sc;
+            float u0 = ((float)hdfmv_fw - aw) * 0.5f / (float)hdfmv_fw;
+            float v0 = ((float)hdfmv_fh - ah) * 0.5f / (float)hdfmv_fh;
+            float u1 = 1.0f - u0, v1 = 1.0f - v0;
+            ps2_vk_vertex *qv = (ps2_vk_vertex *)fr->vptr + rep_nverts;
+            ps2_vk_vertex base;
+            memset(&base, 0, sizeof base);
+            base.z = vz;
+            base.r = vr; base.g = vg; base.b = vb_c; base.a = va;
+            base.q = 1.0f;
+            qv[0] = base; qv[0].x = vx0; qv[0].y = vy0; qv[0].s = u0; qv[0].t = v0;
+            qv[1] = base; qv[1].x = vx1; qv[1].y = vy0; qv[1].s = u1; qv[1].t = v0;
+            qv[2] = base; qv[2].x = vx1; qv[2].y = vy1; qv[2].s = u1; qv[2].t = v1;
+            qv[3] = base; qv[3].x = vx0; qv[3].y = vy0; qv[3].s = u0; qv[3].t = v0;
+            qv[4] = base; qv[4].x = vx1; qv[4].y = vy1; qv[4].s = u1; qv[4].t = v1;
+            qv[5] = base; qv[5].x = vx0; qv[5].y = vy1; qv[5].s = u0; qv[5].t = v1;
+            hdfmv_vfirst = rep_nverts;
+        }
+
+        /* Keep subtitles drawn inside the bottom letterbox bar visible when
+         * zooming a 16:9 story FMV to fill the 16:9 screen. */
+        if (fmv_crop_active) {
+            float ph = present_h > 0 ? (float)present_h : 448.0f;
+            float crop_y1 = fmv_crop_y0 + fmv_crop_h;
+            float bottom_max = -1e9f;
+            for (i = 0; i < rep_ndraws; i++) {
+                const vk_draw *d = &rep_draws[i];
+                float dy0 = 1e9f, dy1 = -1e9f;
+                if (d->rt != present_rt || is_movie_strip(d)) continue;
+                if (d->native == PS2_VK_NATIVE_MESH) {
+                    if (!screen_mesh_rec(d, 0)) continue;
+                    for (u32 k = 0; k < d->count; k++) {
+                        const u8 *r = screen_mesh_rec(d, k);
+                        float y;
+                        if (!r) break;
+                        memcpy(&y, r + 4, 4);
+                        if (y < dy0) dy0 = y;
+                        if (y > dy1) dy1 = y;
+                    }
+                } else if (rep_verts) {
+                    for (u32 k = 0; k < d->count; k++) {
+                        float y = rep_verts[d->first + k].y;
+                        if (y < dy0) dy0 = y;
+                        if (y > dy1) dy1 = y;
+                    }
+                }
+                if (dy1 > dy0 && dy0 >= ph * 0.70f && (dy1 - dy0) <= ph * 0.25f
+                    && dy1 > bottom_max)
+                    bottom_max = dy1;
+            }
+            if (bottom_max > crop_y1 - 6.0f) {
+                sub_shift_y = (crop_y1 - 6.0f) - bottom_max;
+                for (i = 0; i < rep_ndraws; i++) {
+                    const vk_draw *d = &rep_draws[i];
+                    float dy0 = 1e9f, dy1 = -1e9f;
+                    if (d->rt != present_rt || is_movie_strip(d)) continue;
+                    if (d->native == PS2_VK_NATIVE_MESH) {
+                        if (!screen_mesh_rec(d, 0)) continue;
+                        for (u32 k = 0; k < d->count; k++) {
+                            const u8 *r = screen_mesh_rec(d, k);
+                            float y;
+                            if (!r) break;
+                            memcpy(&y, r + 4, 4);
+                            if (y < dy0) dy0 = y;
+                            if (y > dy1) dy1 = y;
+                        }
+                        if (dy1 > dy0 && dy0 >= ph * 0.70f && (dy1 - dy0) <= ph * 0.25f) {
+                            u8 *mv = (u8 *)fr->mvptr;
+                            for (u32 k = 0; k < d->count; k++) {
+                                u32 ix = rep_mesh->idx[d->first + k] + d->mvbase;
+                                float y;
+                                if (ix >= rep_mesh->nrecs) break;
+                                memcpy(&y, rep_mesh->recs + (size_t)ix * MESH_REC_BYTES + 4, 4);
+                                y += sub_shift_y;
+                                memcpy(mv + (size_t)ix * MESH_REC_BYTES + 4, &y, 4);
+                            }
+                        }
+                    } else if (rep_verts) {
+                        ps2_vk_vertex *vp_dst = (ps2_vk_vertex *)fr->vptr;
+                        for (u32 k = 0; k < d->count; k++) {
+                            float y = rep_verts[d->first + k].y;
+                            if (y < dy0) dy0 = y;
+                            if (y > dy1) dy1 = y;
+                        }
+                        if (dy1 > dy0 && dy0 >= ph * 0.70f && (dy1 - dy0) <= ph * 0.25f) {
+                            for (u32 k = 0; k < d->count; k++)
+                                vp_dst[d->first + k].y = rep_verts[d->first + k].y + sub_shift_y;
+                        }
+                    }
+                }
+            }
         }
     }
     for (i = 0; i < rep_ndraws; i++) {
@@ -3722,7 +3843,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             create_target(&rts[rep_draws[i].tex_rt - 1]);
     }
 
-    if (ov_enabled()) ov_scan();
+    if (ov_enabled() && sub_shift_y == 0.0f) ov_scan();
+    else ov_show = 0;
 
     select_target(cmd, &rts[0], &rts[0]);
     cur_rt = 0;
@@ -3956,6 +4078,11 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             s32 x0 = d->scissor[0] < 0 ? 0 : d->scissor[0];
             s32 y0 = d->scissor[2] < 0 ? 0 : d->scissor[2];
             s32 x1 = d->scissor[1] + 1, y1 = d->scissor[3] + 1;
+            if (sub_shift_y < 0.0f && d->rt == present_rt && !is_movie_strip(d)) {
+                s32 dy = (s32)floorf(sub_shift_y);
+                y0 += dy;
+                if (y0 < 0) y0 = 0;
+            }
             if (x0 > (s32)rt_w - 1) x0 = (s32)rt_w - 1;
             if (y0 > (s32)rt_h - 1) y0 = (s32)rt_h - 1;
             if (x1 > (s32)rt_w) x1 = (s32)rt_w;
@@ -4097,7 +4224,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
 
     if (clip_open) colclip_resolve(cmd, &rts[cur_rt], &rts[cur_zrt]);
     if (rendering_open) { vkCmdEndRendering(cmd); rendering_open = 0; }
-    if (ov_on > 0 && present_rt == 0u) ov_promote();
+    if (ov_on > 0 && present_rt == 0u && sub_shift_y == 0.0f) ov_promote();
     stat_verts += rep_nverts;
 }
 
@@ -4110,25 +4237,27 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     float sw = (float)swap_extent.width, sh = (float)swap_extent.height;
     float aspect_dst = sw / (sh > 0.0f ? sh : 1.0f);
     float aspect_src = effective_display_aspect(aspect_dst);
+    float src_y = (float)present_y + (fmv_crop_active ? fmv_crop_y0 : 0.0f);
+    float src_h = fmv_crop_active ? fmv_crop_h : (float)present_h;
     float scale_x = 1.0f, scale_y = 1.0f;
     int letterboxed;
     ps2_vk_display_aspect = aspect_src;
 
     if (aspect_dst > aspect_src) scale_x = aspect_src / aspect_dst;
     else                          scale_y = aspect_dst / aspect_src;
-    if (ps2_cfg.integer_scale && present_h > 0 && sh > 0.0f) {
-        float k = floorf(sh * scale_y / (float)present_h);
+    if (ps2_cfg.integer_scale && src_h > 0.0f && sh > 0.0f) {
+        float k = floorf(sh * scale_y / src_h);
         if (k >= 1.0f) {
             float shape = (sw * scale_x) / (sh * scale_y);
-            float ih = k * (float)present_h;
+            float ih = k * src_h;
             scale_y = ih / sh;
             scale_x = ih * shape / sw;
             if (scale_x > 1.0f) { scale_y /= scale_x; scale_x = 1.0f; }
         }
     }
     letterboxed = scale_x < 0.9999f || scale_y < 0.9999f;
-    if (present_h > 0) {
-        float k = ceilf(sh * scale_y / (float)present_h - 0.01f);
+    if (src_h > 0.0f) {
+        float k = ceilf(sh * scale_y / src_h - 0.01f);
         auto_scale_target = k < 1.0f ? 1u
                           : k > (float)RT_SCALE_MAX ? RT_SCALE_MAX : (u32)k;
     }
@@ -4184,9 +4313,9 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
 
         memset(&pp, 0, sizeof(pp));
         pp.map[0] = ((float)present_w / (float)rt_w) / scale_x;
-        pp.map[1] = ((float)present_h / (float)rt_h) / scale_y;
+        pp.map[1] = (src_h / (float)rt_h) / scale_y;
         pp.map[2] = (float)present_x / (float)rt_w - ox * pp.map[0];
-        pp.map[3] = (float)present_y / (float)rt_h - oy * pp.map[1];
+        pp.map[3] = src_y / (float)rt_h - oy * pp.map[1];
         pp.bound[0] = ox;
         pp.bound[1] = oy;
         pp.bound[2] = ox + scale_x;
@@ -4206,9 +4335,9 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
 
     {
         static u64 last_key;
-        u64 key = ((u64)present_w << 40) | ((u64)present_h << 24)
+        u64 key = ((u64)present_w << 40) | ((u64)(u32)(src_h + 0.5f) << 24)
                 | ((u64)(shown - rts) << 16) | swap_extent.width
-                | ((u64)rt_scale << 56);
+                | ((u64)rt_scale << 56) | ((u64)fmv_crop_active << 63);
         if (key != last_key) {
             last_key = key;
             ps2_log("present: pipe=%p set=%p slot=%u created=%d layout=%d | "

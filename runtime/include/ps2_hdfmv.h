@@ -17,6 +17,10 @@ int ps2_hdfmv_available(void);
    without HD MP4 replacements installed. */
 int ps2_hdfmv_last_movie_is_story(void);
 
+/* Monotonic counter incremented on every PS2 IPU CSC frame decode (mbc >= 256).
+   Used to distinguish live FMV playback from normal 2D menus/UI. */
+u32 ps2_hdfmv_csc_seq(void);
+
 /* Notify CDVD/VFS sector read so we detect movie playback start/loop. */
 void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors);
 

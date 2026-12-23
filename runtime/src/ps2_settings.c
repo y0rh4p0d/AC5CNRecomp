@@ -451,7 +451,7 @@ static _Atomic int aspect_combat_hold;
 static _Atomic int aspect_story_fmv;
 
 void ps2_aspect_note_combat(void) {
-    atomic_store(&aspect_combat_hold, 4);
+    atomic_store(&aspect_combat_hold, 12);
 }
 
 void ps2_aspect_note_story_fmv(int active) {
@@ -491,10 +491,11 @@ float ps2_aspect_compute_src(int mode, int widescreen, float custom_aspect,
     }
 }
 
-/* Compute vertical source crop [out_y0, out_y0 + out_h] inside [0, present_h]
- * for PS4 Dynamic story FMVs so 16:9 letterboxed PS2 FMVs fill a 16:9 screen
- * at exact native pixel aspect ratio (PAR = 4/3 / (W/H)) instead of being
- * horizontally stretched by 4/3x. Returns 1 when vertical crop is active. */
+/* Compute fixed symmetric vertical source crop [out_y0, out_y0 + out_h]
+ * inside [0, present_h] for PS4 Dynamic story FMVs so 16:9 letterboxed PS2
+ * FMVs fill a 16:9 screen at exact native pixel aspect ratio (PAR = 4/3 / (W/H))
+ * without horizontal stretching or per-frame strip-center jitter.
+ * Returns 1 when vertical crop is active. */
 int ps2_aspect_compute_crop(int mode, int in_combat, int in_story_fmv,
                             int hdfmv_active, float present_h,
                             float strip_y0, float strip_y1,
@@ -508,14 +509,10 @@ int ps2_aspect_compute_crop(int mode, int in_combat, int in_story_fmv,
     /* Full-height 16:9 HD MP4 replacement already has no baked letterbox bars. */
     if (hdfmv_active && bh > ph * 0.85f)
         return 0;
-    /* Exact 16:9 height within a 4:3 framebuffer: (4/3) / (16/9) = 3/4 = 0.75. */
+    /* Fixed symmetric 16:9 crop within a 4:3 framebuffer:
+       (4/3) / (16/9) = 3/4 = 0.75 (448p -> y=56..392, 512p -> y=64..448). */
     float crop_h = ph * 0.75f;
-    float cy = (strip_y1 > strip_y0 && bh < ph * 0.90f)
-               ? 0.5f * (strip_y0 + strip_y1)
-               : 0.5f * ph;
-    float y0 = cy - 0.5f * crop_h;
-    if (y0 < 0.0f) y0 = 0.0f;
-    if (y0 + crop_h > ph) y0 = ph - crop_h;
+    float y0 = ph * 0.125f;
     if (out_y0) *out_y0 = y0;
     if (out_h)  *out_h  = crop_h;
     return 1;

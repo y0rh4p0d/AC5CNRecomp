@@ -74,6 +74,7 @@ static int pac_spans_indexed;
 static struct { u32 lo, hi; int is_story; } pac_spans[5];
 static int pac_span_count;
 static volatile int last_movie_story;
+static volatile u32 ipu_csc_seq;
 static u32 n_registered;
 static u64 stat_played, stat_frames_served;
 
@@ -110,6 +111,10 @@ static void track_movie_pac_read(u32 lsn) {
 
 int ps2_hdfmv_last_movie_is_story(void) {
     return __atomic_load_n(&last_movie_story, __ATOMIC_ACQUIRE);
+}
+
+u32 ps2_hdfmv_csc_seq(void) {
+    return __atomic_load_n(&ipu_csc_seq, __ATOMIC_ACQUIRE);
 }
 
 static int strcasecmp_ascii(const char *a, const char *b) {
@@ -547,7 +552,9 @@ void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors) {
 }
 
 void ps2_hdfmv_on_csc(u32 mbc) {
-    if (!n_registered || mbc < 256u) return;
+    if (mbc < 256u) return;
+    __atomic_fetch_add(&ipu_csc_seq, 1u, __ATOMIC_RELEASE);
+    if (!n_registered) return;
     pthread_mutex_lock(&fmv_mu);
     if (playing || req_seq != dec_seq) {
         target_frame++;
@@ -657,7 +664,9 @@ void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors) {
     (void)sectors;
     track_movie_pac_read(lsn);
 }
-void ps2_hdfmv_on_csc(u32 mbc) { (void)mbc; }
+void ps2_hdfmv_on_csc(u32 mbc) {
+    if (mbc >= 256u) __atomic_fetch_add(&ipu_csc_seq, 1u, __ATOMIC_RELEASE);
+}
 void ps2_hdfmv_frame_tick(int saw_movie_strips) { (void)saw_movie_strips; }
 int  ps2_hdfmv_acquire_frame(const u8 **out_bgra, u32 *out_w, u32 *out_h,
                              u32 *out_gen) {

@@ -80,11 +80,11 @@ int main(void) {
             CHECK(feq(par_43, par_169),
                   "Cropped 16:9 story FMV must preserve exact native PAR (%.5f vs %.5f)", par_43, par_169);
         }
-        /* Native PS2 448p off-center letterboxed strips (e.g. y=40..376 -> center 208) */
+        /* Native PS2 448p with noisy/partial strip bounds must still stay locked to fixed center y=56..392 (no vertical jitter) */
         CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 0, 448.0f, 40.0f, 376.0f, &y0, &h) == 1,
               "Letterboxed strips should enable vertical crop");
-        CHECK(feq(y0, 40.0f) && feq(h, 336.0f),
-              "Off-center letterboxed strips should center crop on strip midpoint (got y0=%.2f h=%.2f)", y0, h);
+        CHECK(feq(y0, 56.0f) && feq(h, 336.0f),
+              "Native PS2 story FMV crop must stay fixed at y=56..392 regardless of strip jitter (got y0=%.2f h=%.2f)", y0, h);
         /* PAL 512p native story FMV -> y=64..448 (h=384) */
         CHECK(ps2_aspect_compute_crop(PS2_ASPECT_PS4, 0, 1, 0, 512.0f, 0.0f, 512.0f, &y0, &h) == 1,
               "PAL 512p story FMV should enable vertical crop");
@@ -144,13 +144,13 @@ int main(void) {
     CHECK(ps2_r32(ws_addr_jp[0]) == ws_patch[0] && ps2_r32(ws_addr_jp[1]) == ws_patch[1],
           "combat should patch JP projection constants to 16:9");
 
-    /* Hold survives 2 more fields (3->2->1), then expires on the 4th field (1->0) */
-    ps2_settings_apply_game_patches(); /* 3 -> 2 */
-    CHECK(ps2_aspect_is_combat(), "hold should stay active at 2");
-    ps2_settings_apply_game_patches(); /* 2 -> 1 */
-    CHECK(ps2_aspect_is_combat(), "hold should stay active at 1");
+    /* Hold survives 10 more fields (11->1), then expires on the 12th field (1->0) */
+    for (int f = 0; f < 10; f++) {
+        ps2_settings_apply_game_patches();
+        CHECK(ps2_aspect_is_combat(), "hold should stay active during 12-field window (step %d)", f);
+    }
     ps2_settings_apply_game_patches(); /* 1 -> 0 */
-    CHECK(!ps2_aspect_is_combat(), "hold should expire after 4 fields without mission_Render");
+    CHECK(!ps2_aspect_is_combat(), "hold should expire after 12 fields without mission_Render");
     CHECK(!ps2_aspect_effective_widescreen(), "exiting combat should disable 3D widescreen");
     CHECK(ps2_r32(ws_addr_jp[0]) == ws_orig[0] && ps2_r32(ws_addr_jp[1]) == ws_orig[1],
           "exiting combat should restore 4:3 projection constants");

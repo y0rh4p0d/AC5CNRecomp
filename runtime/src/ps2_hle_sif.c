@@ -276,9 +276,18 @@ void hle_sceSifFreeIopHeap(ps2_ctx *ctx) {
     HRET(iop_free(ps2_arg(ctx, 0)));
 }
 void hle_sceSifAllocSysMemory(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled() && ps2_arg(ctx, 0) == 0u) {
+        u32 a = ps2_iop_emu_alloc(ps2_arg(ctx, 1), 16u);
+        if (a) { HRET(a); return; }
+    }
     HRET(iop_alloc(ps2_arg(ctx, 0), ps2_arg(ctx, 1), ps2_arg(ctx, 2)));
 }
-void hle_sceSifFreeSysMemory(ps2_ctx *ctx) { HRET(iop_free(ps2_arg(ctx, 0))); }
+void hle_sceSifFreeSysMemory(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled() && ps2_iop_emu_free(ps2_arg(ctx, 0)) == 0) {
+        HRET(0); return;
+    }
+    HRET(iop_free(ps2_arg(ctx, 0)));
+}
 void hle_sceSifQueryMemSize(ps2_ctx *ctx) { HRET(PS2_IOP_RAM_SIZE); }
 void hle_sceSifQueryMaxFreeMemSize(ps2_ctx *ctx) {
     u32 run = 0, best = 0;

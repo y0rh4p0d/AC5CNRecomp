@@ -411,16 +411,21 @@ namespace
     }
 
     /* Services that AC5's native runtime owns (PS2/PCSX2 memory card engine,
-     * host CDVD with HD-FMV/PS4-aspect LBA tracking, host SPU2 audio, and pad).
-     * Yielding these SIDs lets AC5 HLE handle them even when PS2_IOP_EMU=1. */
+     * host CDVD with HD-FMV/PS4-aspect LBA tracking, host SPU2/nustream audio,
+     * nufile, and pad). Yielding these SIDs lets AC5 HLE handle them even when
+     * PS2_IOP_EMU=1 so ps2xIOP never hijacks or competes with AC5 audio/saves. */
     bool isHostOwnedRpcSid(uint32_t sid)
     {
         switch (sid)
         {
+        case 0x000695DDu: /* NUSOUND -> AC5 native nusound_rpc / ps2_nustream */
+        case 0x046D046Du: /* LGDEV */
+        case 0x4E554649u: /* NUFILE -> AC5 native nufile_rpc */
         case 0x80000100u: /* PADMAN */
         case 0x80000101u:
         case 0x8000010Fu:
         case 0x8000011Fu:
+        case 0x80000210u: /* DEV */
         case 0x80000400u: /* MCSERV -> AC5 native ps2_memcard_rpc */
         case 0x80000480u: /* MCSERV DEV9 */
         case 0x80000592u: /* CDVD -> AC5 native ps2_hle_cdvd */
@@ -429,12 +434,103 @@ namespace
         case 0x80000597u:
         case 0x8000059Au:
         case 0x8000059Cu:
-        case 0x80000701u: /* LIBSD -> host audio / SPU2 */
+        case 0x80000701u: /* LIBSD / SDRDRV -> host audio / SPU2 */
         case 0x80000704u:
+        case 0x81000201u: /* NUSNDSTR -> AC5 native nusndstr_rpc / ps2_spu2 */
             return true;
         default:
             return false;
         }
+    }
+
+    std::string normalizeModuleKey(std::string_view raw)
+    {
+        size_t start = 0;
+        for (size_t i = 0; i < raw.size(); ++i)
+        {
+            if (raw[i] == '/' || raw[i] == '\\' || raw[i] == ':')
+                start = i + 1;
+        }
+        std::string_view leaf = raw.substr(start);
+        const size_t semi = leaf.find(';');
+        if (semi != std::string_view::npos)
+            leaf = leaf.substr(0, semi);
+        const size_t dot = leaf.rfind('.');
+        if (dot != std::string_view::npos)
+            leaf = leaf.substr(0, dot);
+        std::string out;
+        out.reserve(leaf.size());
+        for (char c : leaf)
+        {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    bool isHostOwnedModuleKey(std::string_view raw)
+    {
+        const std::string key = normalizeModuleKey(raw);
+        if (key.empty())
+            return false;
+        static constexpr std::string_view kOwned[] = {
+            "mcman", "xmcman", "mcserv", "xmcserv",
+            "padman", "xpadman", "sio2man", "xsio2man",
+            "cdvdman", "cdvdfsv", "cdvdstm",
+            "libsd", "sdrdrv",
+            "nusound", "nusndstr", "nufile",
+            "nu_sound", "nu_sndstr", "nu_file",
+            "lgdev",
+        };
+        for (std::string_view owned : kOwned)
+        {
+            if (key == owned || key.find(owned) != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+
+    std::string readIrxIopmodName(uint32_t guest_addr)
+    {
+        uint8_t ehdr[52]{};
+        if (!g_host || !g_host->readGuest(guest_addr, ehdr, sizeof(ehdr)))
+            return {};
+        if (ehdr[0] != 0x7Fu || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F')
+            return {};
+        auto rd16 = [](const uint8_t *p) -> uint16_t {
+            return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+        };
+        auto rd32 = [](const uint8_t *p) -> uint32_t {
+            return static_cast<uint32_t>(p[0]) |
+                   (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) |
+                   (static_cast<uint32_t>(p[3]) << 24);
+        };
+        const uint32_t phoff = rd32(ehdr + 28);
+        const uint16_t phentsize = rd16(ehdr + 42);
+        const uint16_t phnum = rd16(ehdr + 44);
+        if (phentsize < 32u || phnum == 0u || phnum > 32u)
+            return {};
+        for (uint16_t i = 0; i < phnum; ++i)
+        {
+            uint8_t phdr[32]{};
+            if (!g_host->readGuest(guest_addr + phoff + static_cast<uint32_t>(i) * phentsize,
+                                   phdr, sizeof(phdr)))
+                break;
+            if (rd32(phdr + 0) != 0x70000080u) /* PT_MIPS_IOPMOD */
+                continue;
+            const uint32_t off = rd32(phdr + 4);
+            const uint32_t sz = rd32(phdr + 16);
+            if (sz <= 28u)
+                return {};
+            char namebuf[64]{};
+            const size_t nread = std::min<size_t>(sizeof(namebuf) - 1u, sz - 28u);
+            if (!g_host->readGuest(guest_addr + off + 28u, namebuf, nread))
+                return {};
+            namebuf[nread] = '\0';
+            return std::string(namebuf);
+        }
+        return {};
     }
 }
 
@@ -534,6 +630,8 @@ int ps2_iop_emu_load_module(const char *path, const void *args, u32 arg_size,
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
         if (!ps2_iop_emu_enabled() || !path)
             return 0;
+        if (isHostOwnedModuleKey(path))
+            return 0;
         ensureInitializedLocked();
         const auto res = g_iop->loadModule(path, args, arg_size);
         if (!res.handled || res.moduleId < 0)
@@ -564,6 +662,13 @@ int ps2_iop_emu_load_module_buf(u32 guest_addr, const void *args, u32 arg_size,
         if (!ps2_iop_emu_enabled())
             return 0;
         ensureInitializedLocked();
+        const std::string modName = readIrxIopmodName(guest_addr);
+        if (!modName.empty() && isHostOwnedModuleKey(modName))
+        {
+            ps2_log("iop-emu: yielding host-owned IRX buffer '%s' @%08X to AC5 native HLE",
+                    modName.c_str(), guest_addr);
+            return 0;
+        }
         const auto res = g_iop->loadModuleBuffer(guest_addr, args, arg_size);
         if (!res.handled || res.moduleId < 0)
             return 0;

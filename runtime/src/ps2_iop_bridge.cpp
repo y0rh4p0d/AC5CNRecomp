@@ -409,6 +409,33 @@ namespace
         }
         return false;
     }
+
+    /* Services that AC5's native runtime owns (PS2/PCSX2 memory card engine,
+     * host CDVD with HD-FMV/PS4-aspect LBA tracking, host SPU2 audio, and pad).
+     * Yielding these SIDs lets AC5 HLE handle them even when PS2_IOP_EMU=1. */
+    bool isHostOwnedRpcSid(uint32_t sid)
+    {
+        switch (sid)
+        {
+        case 0x80000100u: /* PADMAN */
+        case 0x80000101u:
+        case 0x8000010Fu:
+        case 0x8000011Fu:
+        case 0x80000400u: /* MCSERV -> AC5 native ps2_memcard_rpc */
+        case 0x80000480u: /* MCSERV DEV9 */
+        case 0x80000592u: /* CDVD -> AC5 native ps2_hle_cdvd */
+        case 0x80000593u:
+        case 0x80000595u:
+        case 0x80000597u:
+        case 0x8000059Au:
+        case 0x8000059Cu:
+        case 0x80000701u: /* LIBSD -> host audio / SPU2 */
+        case 0x80000704u:
+            return true;
+        default:
+            return false;
+        }
+    }
 }
 
 extern "C" {
@@ -597,7 +624,7 @@ int ps2_iop_emu_can_bind_rpc(u32 sid)
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled() || !g_iop)
+        if (!ps2_iop_emu_enabled() || !g_iop || isHostOwnedRpcSid(sid))
             return 0;
         return g_iop->canBindRpc(sid) ? 1 : 0;
     }
@@ -614,7 +641,7 @@ int ps2_iop_emu_call_rpc(ps2_ctx *ctx, u32 cd, u32 sid, u32 fno, u32 mode,
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled() || !g_iop)
+        if (!ps2_iop_emu_enabled() || !g_iop || isHostOwnedRpcSid(sid))
             return 0;
         if (!g_iop->canBindRpc(sid))
             return 0;
@@ -666,12 +693,14 @@ void ps2_iop_emu_on_sif_dma(u32 src, u32 dst, u32 size, int after)
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
         if (!ps2_iop_emu_enabled() || !g_iop)
             return;
+        uint32_t iopDst = dst;
+        (void)isIopAddress(dst, iopDst);
         ps2x::iop::SifTransfer xfer{};
         xfer.kind = ps2x::iop::SifTransferKind::SetDma;
         xfer.phase = after ? ps2x::iop::SifTransferPhase::AfterCopy
                            : ps2x::iop::SifTransferPhase::BeforeCopy;
         xfer.sourceAddress = src;
-        xfer.destinationAddress = dst;
+        xfer.destinationAddress = iopDst;
         xfer.size = size;
         g_iop->onSifTransfer(xfer);
     }
@@ -687,11 +716,13 @@ void ps2_iop_emu_on_get_other_data(u32 src, u32 dst, u32 size, int after)
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
         if (!ps2_iop_emu_enabled() || !g_iop)
             return;
+        uint32_t iopSrc = src;
+        (void)isIopAddress(src, iopSrc);
         ps2x::iop::SifTransfer xfer{};
         xfer.kind = ps2x::iop::SifTransferKind::GetOtherData;
         xfer.phase = after ? ps2x::iop::SifTransferPhase::AfterCopy
                            : ps2x::iop::SifTransferPhase::BeforeCopy;
-        xfer.sourceAddress = src;
+        xfer.sourceAddress = iopSrc;
         xfer.destinationAddress = dst;
         xfer.size = size;
         g_iop->onSifTransfer(xfer);
@@ -709,7 +740,8 @@ u32 ps2_iop_emu_alloc(u32 size, u32 align)
         if (!ps2_iop_emu_enabled())
             return 0u;
         ensureInitializedLocked();
-        return g_iop->allocateMemory(size, align ? align : 16u);
+        const uint32_t phys = g_iop->allocateMemory(size, align ? align : 16u);
+        return phys ? (PS2_IOP_RAM_BASE + phys) : 0u;
     }
     catch (...)
     {

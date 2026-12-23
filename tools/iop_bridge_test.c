@@ -214,11 +214,12 @@ int main(void) {
     CHECK(ps2_r32(ee_dst) == 0x13572468u,
           "R3000A IRX wrote 0x13572468 to IOP RAM and sceSifGetOtherData read it back");
 
-    /* 4) Alloc IOP heap + SifSetDma EE -> IOP RAM round-trip */
+    /* 4) Alloc IOP heap + SifSetDma EE -> IOP RAM round-trip (mirrored to ps2_iop_ram) */
     ctx.r[4].ud[0] = 256u;
     hle_sceSifAllocIopHeap(&ctx);
     u32 iop_buf = ctx.r[2].uw[0];
-    CHECK(iop_buf != 0u && iop_buf < PS2_IOP_RAM_SIZE, "hle_sceSifAllocIopHeap allocates inside ps2xIOP RAM");
+    CHECK(iop_buf >= PS2_IOP_RAM_BASE && iop_buf < PS2_IOP_RAM_BASE + PS2_IOP_RAM_SIZE,
+          "hle_sceSifAllocIopHeap returns PS2_IOP_RAM_BASE-mapped IOP address");
 
     u32 ee_src = 0x00010600u;
     u32 sdd = 0x00010700u;
@@ -233,6 +234,8 @@ int main(void) {
     u32 readback = 0;
     CHECK(ps2_iop_emu_read_mem(iop_buf, &readback, 4) && readback == 0xDEADBEEFu,
           "SifSetDma transfers EE RAM into ps2xIOP RAM");
+    CHECK(ps2_r32(iop_buf) == 0xDEADBEEFu,
+          "SifSetDma mirrors IOP writes into AC5 ps2_iop_ram for native HLE (SPU2)");
 
     ctx.r[4].ud[0] = iop_buf;
     hle_sceSifFreeIopHeap(&ctx);
@@ -245,6 +248,14 @@ int main(void) {
     ctx.r[4].ud[0] = path_buf; ctx.r[5].ud[0] = 0; ctx.r[6].ud[0] = 0; ctx.r[7].ud[0] = 0;
     hle_sceSifLoadModule(&ctx);
     CHECK(ps2_iop_emu_can_bind_rpc(0x80001300u), "DBCMAN load activates ps2xIOP SID 0x80001300");
+
+    /* 5b) Host-owned services (MCSERV 0x80000400) must NOT be hijacked by ps2xIOP */
+    const char *mc_path = "rom0:MCSERV";
+    ps2_put_mem(path_buf, mc_path, strlen(mc_path) + 1);
+    ctx.r[4].ud[0] = path_buf; ctx.r[5].ud[0] = 0; ctx.r[6].ud[0] = 0; ctx.r[7].ud[0] = 0;
+    hle_sceSifLoadModule(&ctx);
+    CHECK(!ps2_iop_emu_can_bind_rpc(0x80000400u),
+          "MCSERV SID 0x80000400 yields to AC5 native ps2_memcard_rpc");
 
     /* 6) HLE coexistence: AC5 custom SID still falls back cleanly to HLE */
     ps2_w32(recv, 0u);

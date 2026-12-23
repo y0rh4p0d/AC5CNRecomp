@@ -996,8 +996,17 @@ void ps2_syscall(ps2_ctx *ctx) {
                 ps2_iop_emu_on_sif_dma(src, dst, size, 0);
                 if (tmp) {
                     ps2_get_mem(tmp, src, size);
-                    if (!ps2_iop_emu_write_mem(dst, tmp, size))
+                    if (ps2_iop_emu_write_mem(dst, tmp, size)) {
+                        /* Mirror into AC5's ps2_iop_ram window so native HLE
+                         * consumers (e.g. ps2_spu2.c) see the same IOP bytes. */
+                        u32 mirror = (dst < PS2_IOP_RAM_SIZE)
+                                   ? (PS2_IOP_RAM_BASE + dst) : dst;
+                        if (mirror >= PS2_IOP_RAM_BASE &&
+                            mirror - PS2_IOP_RAM_BASE + size <= PS2_IOP_RAM_SIZE)
+                            ps2_put_mem(mirror, tmp, size);
+                    } else {
                         ps2_put_mem(dst, tmp, size);
+                    }
                     free(tmp);
                 } else {
                     for (u32 k = 0; k < size; k++) ps2_w8(dst + k, ps2_r8(src + k));

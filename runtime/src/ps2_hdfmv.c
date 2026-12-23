@@ -70,8 +70,47 @@ typedef struct {
 static hdfmv_entry catalog[HDFMV_MAX_MOVIES];
 static int catalog_inited;
 static int lba_indexed;
+static int pac_spans_indexed;
+static struct { u32 lo, hi; int is_story; } pac_spans[5];
+static int pac_span_count;
+static volatile int last_movie_story;
 static u32 n_registered;
 static u64 stat_played, stat_frames_served;
+
+static void index_pac_spans_once(void) {
+    static const struct { const char *path; int is_story; } known[] = {
+        { "SMV/MOVIE_NJ.PAC", 1 },
+        { "SMV/MOVIE_NU.PAC", 1 },
+        { "SMV/MOVIE_EU.PAC", 1 },
+        { "SMV/MOVIE.PAC",    1 },
+        { "SMV/BRIEF.PAC",    0 },
+    };
+    if (pac_spans_indexed || !ps2_vfs_ready()) return;
+    pac_spans_indexed = 1;
+    pac_span_count = 0;
+    for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        const ps2_disc_file *f = ps2_vfs_find(known[i].path);
+        if (!f || !f->size) continue;
+        pac_spans[pac_span_count].lo = f->lsn;
+        pac_spans[pac_span_count].hi = f->lsn + ((f->size + 2047u) / 2048u);
+        pac_spans[pac_span_count].is_story = known[i].is_story;
+        pac_span_count++;
+    }
+}
+
+static void track_movie_pac_read(u32 lsn) {
+    if (!pac_spans_indexed) index_pac_spans_once();
+    for (int i = 0; i < pac_span_count; i++) {
+        if (lsn >= pac_spans[i].lo && lsn < pac_spans[i].hi) {
+            __atomic_store_n(&last_movie_story, pac_spans[i].is_story, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+int ps2_hdfmv_last_movie_is_story(void) {
+    return __atomic_load_n(&last_movie_story, __ATOMIC_ACQUIRE);
+}
 
 static int strcasecmp_ascii(const char *a, const char *b) {
     while (*a && *b) {
@@ -465,6 +504,7 @@ static void ensure_decoder_thread(void) {
 
 void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors) {
     (void)sectors;
+    track_movie_pac_read(lsn);
     if (!n_registered) return;
     if (!lba_indexed) index_disc_lbas_once();
     for (int k = 0; k < HDFMV_MAX_MOVIES; k++) {
@@ -613,7 +653,10 @@ void ps2_hdfmv_shutdown(void) {
 
 #else
 
-void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors) { (void)lsn; (void)sectors; }
+void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors) {
+    (void)sectors;
+    track_movie_pac_read(lsn);
+}
 void ps2_hdfmv_on_csc(u32 mbc) { (void)mbc; }
 void ps2_hdfmv_frame_tick(int saw_movie_strips) { (void)saw_movie_strips; }
 int  ps2_hdfmv_acquire_frame(const u8 **out_bgra, u32 *out_w, u32 *out_h,

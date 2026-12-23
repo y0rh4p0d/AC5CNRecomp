@@ -723,19 +723,31 @@ static void dma_from_peripheral(int ch, u32 madr, u32 qwc) {
     if (ch == 8) {
         u8 *dst = dma_host_ptr(madr);
         u32 sadr = dma[8].sadr & (PS2_SPR_SIZE - 1u);
+        u32 room, n;
         if (!dst) return;
-        for (u32 i = 0; i < qwc; i++)
+        room = dma_src_run(madr, qwc > 0x0FFFFFFFu ? 0xFFFFFFF0u : qwc * 16u) / 16u;
+        n = qwc < room ? qwc : room;
+        for (u32 i = 0; i < n; i++)
             memcpy(dst + i * 16,
                    ps2_spr + ((sadr + i * 16) & (PS2_SPR_SIZE - 16)), 16);
-        dma[8].sadr = sadr + qwc * 16;
+        dma[8].sadr = (sadr + n * 16u) & (PS2_SPR_SIZE - 1u);
     }
 }
 
-static void dma_run_chain(int ch) {
+static void dma_chain_xfer(int ch, int to_peripheral, u32 madr, u32 qwc) {
+    dma[ch].madr = madr;
+    if (qwc) {
+        if (to_peripheral) dma_to_peripheral(ch, madr, qwc);
+        else               dma_from_peripheral(ch, madr, qwc);
+        dma[ch].madr = madr + qwc * 16u;
+    }
+}
+
+static void dma_run_chain(int ch, int to_peripheral) {
     u32 tte = (dma[ch].chcr >> 6) & 1u;
     u32 tie = (dma[ch].chcr >> 7) & 1u;
-    u32 guard = 0;
-    while (guard++ < 0x40000) {
+    int done = 0;
+    while (!done) {
         const ps2_reg128 *tagq = guest_qw(dma[ch].tadr);
         u64 tag;
         u32 qwc, id, irq, addr;
@@ -745,6 +757,7 @@ static void dma_run_chain(int ch) {
         id = (u32)((tag >> 28) & 7u);
         irq = (u32)((tag >> 31) & 1u);
         addr = (u32)((tag >> 32) & 0xFFFFFFF0u);
+        dma[ch].chcr = (dma[ch].chcr & 0x0000FFFFu) | ((u32)tag & 0xFFFF0000u);
         if (ch == 0 || ch == 1)
             ps2_vif_note_tag(ch, dma[ch].tadr, (u32)tag, (u32)(tag >> 32));
         if ((ch == 0 || ch == 1 || ch == 2) && qwc > 8192u
@@ -782,16 +795,16 @@ static void dma_run_chain(int ch) {
         }
         switch (id) {
         case 0:
-            if (qwc) dma_to_peripheral(ch, addr, qwc);
-            dma[ch].tadr += 16;
-            guard = 0x40000;
+            dma_chain_xfer(ch, to_peripheral, addr, qwc);
+            dma[ch].tadr += 16u;
+            done = 1;
             break;
         case 1:
-            if (qwc) dma_to_peripheral(ch, dma[ch].tadr + 16, qwc);
-            dma[ch].tadr += 16 + qwc * 16;
+            dma_chain_xfer(ch, to_peripheral, dma[ch].tadr + 16u, qwc);
+            dma[ch].tadr += 16u + qwc * 16u;
             break;
         case 2:
-            if (qwc) dma_to_peripheral(ch, dma[ch].tadr + 16, qwc);
+            dma_chain_xfer(ch, to_peripheral, dma[ch].tadr + 16u, qwc);
             dma[ch].tadr = addr;
             break;
         case 3:
@@ -804,39 +817,38 @@ static void dma_run_chain(int ch) {
                             addr, qwc, dma[ch].tadr);
                 }
             }
-            if (qwc) dma_to_peripheral(ch, addr, qwc);
-            dma[ch].tadr += 16;
+            dma_chain_xfer(ch, to_peripheral, addr, qwc);
+            dma[ch].tadr += 16u;
             break;
         case 5: {
-            if (qwc) dma_to_peripheral(ch, dma[ch].tadr + 16, qwc);
             u32 asp = (dma[ch].chcr >> 4) & 3u;
-            if (asp >= 2u) { guard = 0x40000; break; }
-            u32 ret = dma[ch].tadr + 16 + qwc * 16;
-            if (asp == 0) dma[ch].asr0 = ret;
-            else dma[ch].asr1 = ret;
+            dma_chain_xfer(ch, to_peripheral, dma[ch].tadr + 16u, qwc);
+            if (asp >= 2u) { done = 1; break; }
+            u32 ret = dma[ch].tadr + 16u + qwc * 16u;
+            if (asp == 0u) dma[ch].asr0 = ret;
+            else           dma[ch].asr1 = ret;
             dma[ch].chcr = (dma[ch].chcr & ~0x30u) | ((asp + 1u) << 4);
             dma[ch].tadr = addr;
             break;
         }
         case 6: {
-            if (qwc) dma_to_peripheral(ch, dma[ch].tadr + 16, qwc);
             u32 asp = (dma[ch].chcr >> 4) & 3u;
-            if (asp == 0 || asp > 2u) { guard = 0x40000; break; }
-            if (asp == 2) { dma[ch].tadr = dma[ch].asr1; dma[ch].asr1 = 0; }
-            else { dma[ch].tadr = dma[ch].asr0; dma[ch].asr0 = 0; }
+            dma_chain_xfer(ch, to_peripheral, dma[ch].tadr + 16u, qwc);
+            if (asp == 0u || asp > 2u) { done = 1; break; }
+            if (asp == 2u) dma[ch].tadr = dma[ch].asr1;
+            else           dma[ch].tadr = dma[ch].asr0;
             dma[ch].chcr = (dma[ch].chcr & ~0x30u) | ((asp - 1u) << 4);
             break;
         }
         case 7:
-            if (qwc) dma_to_peripheral(ch, dma[ch].tadr + 16, qwc);
-            guard = 0x40000;
+            dma_chain_xfer(ch, to_peripheral, dma[ch].tadr + 16u, qwc);
+            done = 1;
             break;
         default:
-            guard = 0x40000;
+            done = 1;
             break;
         }
-        if (irq && tie) break;
-        if (guard >= 0x40000) break;
+        if (irq && tie) done = 1;
     }
     if (ch == 1 || ch == 2) rn_dma_attrib(ch, 0u);
 }
@@ -1066,11 +1078,13 @@ static void dma_start(int ch) {
         default:                                to_peripheral = (int)dir; break;
         }
         if (mod == 1) {
-            dma_run_chain(ch);
+            dma_run_chain(ch, to_peripheral);
         } else if (to_peripheral) {
             dma_to_peripheral(ch, dma[ch].madr, dma[ch].qwc);
+            dma[ch].madr += dma[ch].qwc * 16u;
         } else {
             dma_from_peripheral(ch, dma[ch].madr, dma[ch].qwc);
+            dma[ch].madr += dma[ch].qwc * 16u;
         }
     }
     dma[ch].qwc = 0;
@@ -1184,7 +1198,7 @@ static void hw_write32(u32 a, u32 v) {
     case 0x1000E060u: d_stadr = v; return;
     case 0x1000F000u: intc_stat &= ~v; return;
     case 0x1000F010u: intc_mask ^= v; return;
-    case 0x1000F520u: d_enable = v; return;
+    case 0x1000F520u: return;
     case 0x1000F590u: d_enable = v; return;
     default: break;
     }

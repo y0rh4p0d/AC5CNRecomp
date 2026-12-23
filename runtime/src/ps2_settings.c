@@ -218,7 +218,7 @@ static void sanitize(ps2_settings *s) {
     s->fs_w = clampi(s->fs_w, 0, 16384);
     s->fs_h = clampi(s->fs_h, 0, 16384);
     s->fs_hz = clampf(s->fs_hz, 0.0f, 1000.0f);
-    s->aspect = clampi(s->aspect, 0, 4);
+    s->aspect = clampi(s->aspect, 0, PS2_ASPECT_PS4);
     s->aspect_custom = clampf(s->aspect_custom, 0.5f, 4.0f);
     s->integer_scale = s->integer_scale != 0;
     s->widescreen = s->widescreen != 0;
@@ -270,7 +270,7 @@ static const cfg_field fields[] = {
     FI("display", "fullscreen_width", fs_w, "exclusive fullscreen; 0 = desktop resolution"),
     FI("display", "fullscreen_height", fs_h, ""),
     FF("display", "fullscreen_refresh", fs_hz, "Hz; 0 = desktop refresh rate"),
-    FI("display", "aspect", aspect, "0 stretch to window, 1 auto (4:3, 16:9 with widescreen), 2 4:3, 3 16:9, 4 custom"),
+    FI("display", "aspect", aspect, "0 stretch to window, 1 auto (4:3, 16:9 with widescreen), 2 4:3, 3 16:9, 4 custom, 5 PS4 dynamic (16:9 combat & story FMV, 4:3 elsewhere)"),
     FF("display", "aspect_custom", aspect_custom, "width / height"),
     FI("display", "integer_scale", integer_scale, "1 whole-number scaling only"),
     FI("display", "widescreen", widescreen, "1 apply the 16:9 game patch"),
@@ -323,13 +323,20 @@ static void log_summary(const char *source) {
             ps2_cfg.widescreen, present_n[ps2_cfg.present_mode], ps2_cfg.fps_limit);
 }
 
+static void apply_env_overrides(void) {
+    const char *e = getenv("PS2_ASPECT");
+    if (e && (strcmp(e, "ps4") == 0 || strcmp(e, "PS4") == 0))
+        ps2_cfg.aspect = PS2_ASPECT_PS4;
+}
+
 void ps2_settings_load(void) {
     char line[512], section[64] = "";
     FILE *f;
     ps2_settings_defaults(&ps2_cfg);
-    if (cfg_file_disabled) return;
+    if (cfg_file_disabled) { apply_env_overrides(); return; }
     f = fopen(ps2_settings_path(), "r");
     if (!f) {
+        apply_env_overrides();
         log_summary("no settings file, defaults");
         return;
     }
@@ -378,6 +385,7 @@ void ps2_settings_load(void) {
         }
     }
     fclose(f);
+    apply_env_overrides();
     sanitize(&ps2_cfg);
     ps2_cfg.preset = ps2_settings_preset_matches(&ps2_cfg);
     ps2_log("settings: loaded %s", ps2_settings_path());
@@ -439,21 +447,70 @@ static const u32 ws_addr_jp[2] = { 0x00440BA8u, 0x00440BACu };
 static const u32 ws_orig[2]    = { 0x440315C2u, 0x441013D7u };
 static const u32 ws_patch[2]   = { 0x43D638F3u, 0x43EB7385u };
 
+static _Atomic int aspect_combat_hold;
+static _Atomic int aspect_story_fmv;
+
+void ps2_aspect_note_combat(void) {
+    atomic_store(&aspect_combat_hold, 4);
+}
+
+void ps2_aspect_note_story_fmv(int active) {
+    atomic_store(&aspect_story_fmv, active ? 1 : 0);
+}
+
+int ps2_aspect_is_combat(void) {
+    return atomic_load(&aspect_combat_hold) > 0;
+}
+
+int ps2_aspect_is_story_fmv(void) {
+    return atomic_load(&aspect_story_fmv) != 0;
+}
+
+int ps2_aspect_effective_widescreen(void) {
+    if (ps2_cfg.aspect == PS2_ASPECT_PS4)
+        return ps2_aspect_is_combat();
+    return ps2_cfg.widescreen != 0;
+}
+
+float ps2_aspect_compute_src(int mode, int widescreen, float custom_aspect,
+                             float dst_aspect, int in_combat, int in_story_fmv) {
+    switch (mode) {
+    case PS2_ASPECT_AUTO:
+        return widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    case PS2_ASPECT_4_3:
+        return 4.0f / 3.0f;
+    case PS2_ASPECT_16_9:
+        return 16.0f / 9.0f;
+    case PS2_ASPECT_CUSTOM:
+        return custom_aspect > 0.0f ? custom_aspect : dst_aspect;
+    case PS2_ASPECT_PS4:
+        return (in_combat || in_story_fmv) ? 16.0f / 9.0f : 4.0f / 3.0f;
+    case PS2_ASPECT_STRETCH:
+    default:
+        return dst_aspect;
+    }
+}
+
 void ps2_settings_apply_game_patches(void) {
     static int logged = -1;
     const u32 *ws_addr = ac5_is_jp() ? ws_addr_jp : ws_addr_us;
+    int hold = atomic_load(&aspect_combat_hold);
+    int want_ws;
+    if (hold > 0) atomic_compare_exchange_strong(&aspect_combat_hold, &hold, hold - 1);
+    want_ws = ps2_aspect_effective_widescreen();
     if (!ps2_ram) return;
     for (int i = 0; i < 2; i++) {
         u32 cur = ps2_r32(ws_addr[i]);
-        if (ps2_cfg.widescreen) {
+        if (want_ws) {
             if (cur == ws_orig[i]) ps2_w32(ws_addr[i], ws_patch[i]);
         } else if (cur == ws_patch[i]) {
             ps2_w32(ws_addr[i], ws_orig[i]);
         }
     }
-    if (logged != ps2_cfg.widescreen) {
-        logged = ps2_cfg.widescreen;
-        ps2_log("settings: widescreen patch %s", logged ? "on" : "off");
+    if (logged != want_ws) {
+        logged = want_ws;
+        ps2_log("settings: widescreen patch %s%s", logged ? "on" : "off",
+                ps2_cfg.aspect == PS2_ASPECT_PS4 ? " (PS4 dynamic)" : "");
     }
 }
 

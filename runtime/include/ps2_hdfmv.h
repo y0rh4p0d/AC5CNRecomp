@@ -12,6 +12,11 @@ int ps2_hdfmv_load_dir(const char *dir, int priority, const char *mod_id);
 /* Non-zero if at least one HD movie replacement is registered. */
 int ps2_hdfmv_available(void);
 
+/* Non-zero if the most recent FMV sector read belongs to a story FMV
+   (SMV/MOVIE*.PAC) rather than a briefing FMV (SMV/BRIEF.PAC). Works even
+   without HD MP4 replacements installed. */
+int ps2_hdfmv_last_movie_is_story(void);
+
 /* Notify CDVD/VFS sector read so we detect movie playback start/loop. */
 void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors);
 

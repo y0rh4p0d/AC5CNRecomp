@@ -1,0 +1,8 @@
+Upstream: https://github.com/ran-j/PS2Recomp (subdirectory: ps2xIOP/)
+License: GNU General Public License v3.0 (GPLv3)
+Imported commit: d21b8ac (2026-12-22)
+
+Local modifications kept strictly minimal for upstream syncability:
+- tests/iop_import_tests.cpp: use localtime_s on _WIN32 (MinGW GCC compatibility)
+- Zero modifications to include/ or src/. All Ace Combat 5 host integration lives in
+  runtime/include/ps2_iop_bridge.h and runtime/src/ps2_iop_bridge.cpp.

@@ -366,13 +366,15 @@ void resolution_controls() {
 
 const char *const ASPECTS[] = {
     "Stretch to fill the window", "Auto (4:3, or 16:9 with widescreen)", "4:3", "16:9", "Custom",
+    "PS4 Dynamic (16:9 combat & story FMV, 4:3 menus)",
 };
 
 void aspect_controls() {
-    if (ImGui::Combo("Aspect ratio", &ps2_cfg.aspect, ASPECTS, 5)) changed(0);
+    if (ImGui::Combo("Aspect ratio", &ps2_cfg.aspect, ASPECTS, 6)) changed(0);
     help("The shape of the picture inside the window. Auto keeps the PS2's 4:3 picture "
-         "undistorted and becomes 16:9 when the widescreen patch is on. Stretch fills the "
-         "window whatever its shape, which is how the runtime always behaved.");
+         "undistorted and becomes 16:9 when the widescreen patch is on. PS4 Dynamic switches "
+         "automatically to 16:9 during combat and story FMVs and pillars to 4:3 in menus, "
+         "briefings, and the hangar (matching the PS4 port). Stretch fills the window.");
     env_note("PS2_ASPECT", "overrides the aspect ratio");
     if (ps2_cfg.aspect == PS2_ASPECT_CUSTOM
         && ImGui::SliderFloat("Custom ratio", &ps2_cfg.aspect_custom, 1.0f, 3.0f, "%.3f : 1"))
@@ -380,16 +382,23 @@ void aspect_controls() {
 }
 
 void widescreen_control() {
+    bool ps4_dyn = ps2_cfg.aspect == PS2_ASPECT_PS4;
     bool ws = ps2_cfg.widescreen != 0;
-    if (ImGui::Checkbox("Widescreen (16:9)", &ws)) {
+    if (ps4_dyn) {
+        ImGui::TextDisabled("Widescreen (16:9): managed automatically by PS4 Dynamic mode.");
+        help("In PS4 Dynamic mode, the 16:9 camera patch turns on automatically during combat "
+             "and off in 4:3 menus and the hangar so 3D models are never squished.");
+    } else if (ImGui::Checkbox("Widescreen (16:9)", &ws)) {
         ps2_cfg.widescreen = ws;
         if (ws && ps2_cfg.aspect == PS2_ASPECT_4_3) ps2_cfg.aspect = PS2_ASPECT_AUTO;
         changed(0);
     }
-    help("Applies the 16:9 patch from PCSX2's patch database (by nemesis2000) to the game's "
-         "own camera, so the 3D view really is wider instead of stretched. Use Auto or 16:9 "
-         "aspect with it.");
-    if (ws) {
+    if (!ps4_dyn) {
+        help("Applies the 16:9 patch from PCSX2's patch database (by nemesis2000) to the game's "
+             "own camera, so the 3D view really is wider instead of stretched. Use Auto or 16:9 "
+             "aspect with it.");
+    }
+    if (ws || ps4_dyn) {
         static const char *const HUD_LAYOUTS[] = { "Stretched with the picture",
                                                    "4:3 in the centre" };
         if (ImGui::Combo("HUD layout", &ps2_cfg.hud_layout, HUD_LAYOUTS, 2)) changed(0);
@@ -398,7 +407,7 @@ void widescreen_control() {
              "the screen; markers placed on things in the world stay on them. Needs the "
              "native 2D layer (on unless PS2_RN_2D=0).");
     }
-    if (ws && ps2_cfg.aspect == PS2_ASPECT_STRETCH && g_window) {
+    if (ws && !ps4_dyn && ps2_cfg.aspect == PS2_ASPECT_STRETCH && g_window) {
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(g_window, &w, &h);
         if (h > 0 && std::fabs((float)w / (float)h - 16.0f / 9.0f) > 0.05f)

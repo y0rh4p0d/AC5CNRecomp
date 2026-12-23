@@ -162,6 +162,7 @@ You don't need to. Everything in `config/` is already generated and committed, s
 - `cmake/`: cross-compilation toolchain files (including Windows ARM64)
 - `third_party/imgui/`: Dear ImGui, used for the settings menu
 - `third_party/lua/`: Lua 5.4.9
+- `third_party/ps2xIOP/`: Experimental BIOS-less IOP/IRX emulator (imported from `ran-j/PS2Recomp`, enabled at runtime with `PS2_IOP_EMU=1`, falling back to native HLE for unserviced modules/RPCs)
 - `generated/` / `generated_jp/`: the recompiler's output, which you create in step 3
 
 ## Troubleshooting
@@ -177,4 +178,4 @@ You don't need to. Everything in `config/` is already generated and committed, s
 
 Ace Combat is a trademark of Bandai Namco Entertainment. This project isn't affiliated with or endorsed by them in any way. No game files are included, and I won't share any, so please don't ask.
 
-The code in this repo is released under the Apache License 2.0, see `LICENSE`. Dear ImGui is MIT licensed and keeps its own license in `third_party/imgui/LICENSE.txt`. Lua is MIT licensed too, see `third_party/lua/LICENSE.html`.
+This experimental branch links `ps2xIOP` (from [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp), licensed under GPLv3), so the combined work in this branch is distributed under the **GNU General Public License v3.0** (see `LICENSE`). The original Ace Combat 5 static recompilation codebase remains attributed under Apache License 2.0 (see `LICENSE-APACHE-2.0`), which is compatible with GPLv3 for combined distribution. Dear ImGui is MIT licensed (`third_party/imgui/LICENSE.txt`) and Lua is MIT licensed (`third_party/lua/LICENSE.html`).

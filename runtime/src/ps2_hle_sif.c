@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "ps2_hle.h"
+#include "ps2_iop_bridge.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -77,9 +78,10 @@ void hle_sceSifBindRpc(ps2_ctx *ctx) {
     u32 sid = ps2_arg(ctx, 1);
     u32 mode = ps2_arg(ctx, 2);
     rpc_service *s = find_service(sid);
+    int emu_bound = ps2_iop_emu_can_bind_rpc(sid);
 
     bind_count++;
-    if (!s && !seen_unknown(sid))
+    if (!emu_bound && !s && !seen_unknown(sid))
         ps2_log("rpc: bind to unserviced id %08X -- answering with an empty "
                 "server; calls on it will return zero-filled replies", sid);
 
@@ -130,6 +132,17 @@ void hle_sceSifCallRpc(ps2_ctx *ctx) {
     ps2_w32(cd + CD_MODE, mode);
     ps2_w32(cd + CD_PADDR, 0);
 
+    if (ps2_iop_emu_enabled()) {
+        int emu_rc = 0;
+        if (ps2_iop_emu_call_rpc(ctx, cd, sid, fno, mode,
+                                 send, ssize > 0 ? (u32)ssize : 0u,
+                                 recv, rsize > 0 ? (u32)rsize : 0u,
+                                 endfn, para, &emu_rc)) {
+            HRET(emu_rc);
+            return;
+        }
+    }
+
     if (s) {
         s->calls++;
         rc = s->fn(ctx, fno, send, ssize, recv, rsize);
@@ -179,16 +192,32 @@ void hle_sceSifGetOtherData(ps2_ctx *ctx) {
     u32 src  = ps2_arg(ctx, 1);
     u32 dest = ps2_arg(ctx, 2);
     s32 size = (s32)ps2_arg(ctx, 3);
+    if (size > 0 && ps2_iop_emu_enabled()) {
+        u8 *tmp = (u8 *)malloc((size_t)size);
+        ps2_iop_emu_on_get_other_data(src, dest, (u32)size, 0);
+        if (tmp && ps2_iop_emu_read_mem(src, tmp, (size_t)size)) {
+            ps2_put_mem(dest, tmp, (size_t)size);
+            free(tmp);
+            ps2_iop_emu_on_get_other_data(src, dest, (u32)size, 1);
+            ps2_w32(rd + CD_PADDR, 0);
+            ps2_w32(rd + CD_TID, (u32)-1);
+            HRET(0);
+            return;
+        }
+        free(tmp);
+    }
     for (s32 i = 0; i < size; i++) ps2_w8(dest + (u32)i, ps2_r8(src + (u32)i));
+    if (size > 0 && ps2_iop_emu_enabled())
+        ps2_iop_emu_on_get_other_data(src, dest, (u32)size, 1);
     ps2_w32(rd + CD_PADDR, 0);
     ps2_w32(rd + CD_TID, (u32)-1);
     HRET(0);
 }
 
-void hle_sceSifResetIop(ps2_ctx *ctx)   { HRET(1); }
+void hle_sceSifResetIop(ps2_ctx *ctx)   { if (ps2_iop_emu_enabled()) ps2_iop_emu_reset(); HRET(1); }
 void hle_sceSifSyncIop(ps2_ctx *ctx)    { HRET(1); }
 void hle_sceSifIsAliveIop(ps2_ctx *ctx) { HRET(1); }
-void hle_sceSifRebootIop(ps2_ctx *ctx)  { HRET(1); }
+void hle_sceSifRebootIop(ps2_ctx *ctx)  { if (ps2_iop_emu_enabled()) ps2_iop_emu_reset(); HRET(1); }
 void hle_sceSifInitCmd(ps2_ctx *ctx)    { HRET(0); }
 void hle_sceSifExitCmd(ps2_ctx *ctx)    { HRET(0); }
 void hle_sceSifInitIopHeap(ps2_ctx *ctx){ HRET(0); }
@@ -234,9 +263,18 @@ static int iop_free(u32 address) {
 }
 
 void hle_sceSifAllocIopHeap(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled()) {
+        u32 a = ps2_iop_emu_alloc(ps2_arg(ctx, 0), 16u);
+        if (a) { HRET(a); return; }
+    }
     HRET(iop_alloc(0, ps2_arg(ctx, 0), 0));
 }
-void hle_sceSifFreeIopHeap(ps2_ctx *ctx) { HRET(iop_free(ps2_arg(ctx, 0))); }
+void hle_sceSifFreeIopHeap(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled() && ps2_iop_emu_free(ps2_arg(ctx, 0)) == 0) {
+        HRET(0); return;
+    }
+    HRET(iop_free(ps2_arg(ctx, 0)));
+}
 void hle_sceSifAllocSysMemory(ps2_ctx *ctx) {
     HRET(iop_alloc(ps2_arg(ctx, 0), ps2_arg(ctx, 1), ps2_arg(ctx, 2)));
 }
@@ -258,36 +296,85 @@ void hle_sceSifQueryTotalFreeMemSize(ps2_ctx *ctx) {
 
 static int next_module_id = 3;
 
-static void load_module_common(ps2_ctx *ctx, const char *what, u32 name_addr) {
-    char name[128];
+static void load_module_common(ps2_ctx *ctx, const char *what, u32 name_addr,
+                               u32 arg_len, u32 arg_ptr, u32 res_ptr, int is_buf) {
+    char name[256];
+    u8 arg_buf[512];
+    const void *args = NULL;
+    u32 alen = arg_len;
+    if (alen > sizeof(arg_buf)) alen = (u32)sizeof(arg_buf);
+    if (alen && arg_ptr) {
+        ps2_get_mem(arg_buf, arg_ptr, alen);
+        args = arg_buf;
+    }
+    if (ps2_iop_emu_enabled()) {
+        s32 mod_id = -1, start_res = 0;
+        int ok = 0;
+        if (is_buf) {
+            ok = ps2_iop_emu_load_module_buf(name_addr, args, alen, &mod_id, &start_res);
+        } else if (name_addr) {
+            ps2_get_str(name_addr, name, sizeof(name));
+            ok = ps2_iop_emu_load_module(name, args, alen, &mod_id, &start_res);
+        }
+        if (ok) {
+            if (res_ptr) ps2_w32(res_ptr, (u32)start_res);
+            HRET(mod_id);
+            return;
+        }
+    }
     int id = next_module_id++;
-    if (name_addr) {
+    if (!is_buf && name_addr) {
         ps2_get_str(name_addr, name, sizeof(name));
         ps2_log("iop: %s '%s' -> id %d (serviced natively)", what, name, id);
     } else {
         ps2_log("iop: %s <buffer> -> id %d (serviced natively)", what, id);
     }
+    if (res_ptr) ps2_w32(res_ptr, 0u);
     HRET(id);
 }
 
 void hle_sceSifLoadModule(ps2_ctx *ctx) {
-    load_module_common(ctx, "LoadModule", ps2_arg(ctx, 0));
+    load_module_common(ctx, "LoadModule", ps2_arg(ctx, 0),
+                       ps2_arg(ctx, 1), ps2_arg(ctx, 2), 0u, 0);
 }
 void hle_sceSifLoadStartModule(ps2_ctx *ctx) {
-    load_module_common(ctx, "LoadStartModule", ps2_arg(ctx, 0));
+    load_module_common(ctx, "LoadStartModule", ps2_arg(ctx, 0),
+                       ps2_arg(ctx, 1), ps2_arg(ctx, 2), ps2_arg(ctx, 3), 0);
 }
 void hle_sceSifLoadModuleBuffer(ps2_ctx *ctx) {
-    load_module_common(ctx, "LoadModuleBuffer", 0);
+    load_module_common(ctx, "LoadModuleBuffer", ps2_arg(ctx, 0),
+                       ps2_arg(ctx, 1), ps2_arg(ctx, 2), 0u, 1);
 }
 void hle_sceSifLoadStartModuleBuffer(ps2_ctx *ctx) {
-    load_module_common(ctx, "LoadStartModuleBuffer", 0);
+    load_module_common(ctx, "LoadStartModuleBuffer", ps2_arg(ctx, 0),
+                       ps2_arg(ctx, 1), ps2_arg(ctx, 2), ps2_arg(ctx, 3), 1);
 }
 void hle_sceSifLoadElf(ps2_ctx *ctx)      { HRET(0); }
 void hle_sceSifLoadElfPart(ps2_ctx *ctx)  { HRET(0); }
-void hle_sceSifStopModule(ps2_ctx *ctx)   { HRET(0); }
-void hle_sceSifUnloadModule(ps2_ctx *ctx) { HRET(0); }
+void hle_sceSifStopModule(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled()) {
+        s32 res = 0;
+        u32 res_ptr = ps2_arg(ctx, 3);
+        if (ps2_iop_emu_stop_module((s32)ps2_arg(ctx, 0), &res)) {
+            if (res_ptr) ps2_w32(res_ptr, (u32)res);
+            HRET(0);
+            return;
+        }
+    }
+    HRET(0);
+}
+void hle_sceSifUnloadModule(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled()) (void)ps2_iop_emu_stop_module((s32)ps2_arg(ctx, 0), NULL);
+    HRET(0);
+}
 void hle_sceSifSearchModuleByName(ps2_ctx *ctx)    { HRET(-1); }
-void hle_sceSifSearchModuleByAddress(ps2_ctx *ctx) { HRET(-1); }
+void hle_sceSifSearchModuleByAddress(ps2_ctx *ctx) {
+    if (ps2_iop_emu_enabled()) {
+        HRET(ps2_iop_emu_find_module_by_addr(ps2_arg(ctx, 0)));
+        return;
+    }
+    HRET(-1);
+}
 void hle_sceSifLoadFileReset(ps2_ctx *ctx) { HRET(0); }
 
 void hle_sceSifWriteBackDCache(ps2_ctx *ctx) { HRET(0); }

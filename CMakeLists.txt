@@ -103,6 +103,19 @@ target_include_directories(lua54 PUBLIC "${LUA_DIR}")
 set_source_files_properties(${LUA_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 target_compile_options(lua54 PRIVATE -O2)
 
+option(PS2_BUILD_IOP_TESTS "build the ps2xIOP standalone test suites" OFF)
+if(PS2_BUILD_IOP_TESTS)
+  enable_testing()
+endif()
+set(PS2X_IOP_BUILD_TESTS ${PS2_BUILD_IOP_TESTS} CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_SOURCE_DIR}/third_party/ps2xIOP")
+
+add_library(ps2_iop_bridge STATIC runtime/src/ps2_iop_bridge.cpp)
+target_compile_features(ps2_iop_bridge PRIVATE cxx_std_20)
+target_include_directories(ps2_iop_bridge PRIVATE runtime/include)
+target_link_libraries(ps2_iop_bridge PUBLIC ps2x::iop)
+target_compile_options(ps2_iop_bridge PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+
 set(IMGUI_DIR "${CMAKE_SOURCE_DIR}/third_party/imgui")
 set(IMGUI_SOURCES
     ${IMGUI_DIR}/imgui.cpp
@@ -120,7 +133,7 @@ target_include_directories(ac5 PRIVATE runtime/include "${GEN_DIR}"
                                        ${SDL3_INCLUDE_DIRS} ${Vulkan_INCLUDE_DIRS})
 target_link_directories(ac5 PRIVATE ${SDL3_LIBRARY_DIRS})
 target_link_libraries(ac5 PRIVATE Threads::Threads m ${CMAKE_DL_LIBS}
-                                  ${SDL3_LIBRARIES} Vulkan::Vulkan lua54)
+                                  ${SDL3_LIBRARIES} Vulkan::Vulkan lua54 ps2_iop_bridge)
 if(WIN32)
   target_link_libraries(ac5 PRIVATE mfplat mfreadwrite mfuuid ole32)
 endif()
@@ -172,7 +185,7 @@ target_include_directories(gsreplay PRIVATE runtime/include "${GEN_DIR}"
                                             ${Vulkan_INCLUDE_DIRS})
 target_link_directories(gsreplay PRIVATE ${SDL3_LIBRARY_DIRS})
 target_link_libraries(gsreplay PRIVATE Threads::Threads m
-                                       ${SDL3_LIBRARIES} Vulkan::Vulkan)
+                                       ${SDL3_LIBRARIES} Vulkan::Vulkan ps2_iop_bridge)
 if(WIN32)
   target_link_libraries(gsreplay PRIVATE mfplat mfreadwrite mfuuid ole32)
 endif()

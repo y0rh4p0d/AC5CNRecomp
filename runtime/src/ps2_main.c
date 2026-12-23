@@ -1,6 +1,8 @@
 #include "ps2_runtime.h"
+#include "ps2_region.h"
 #include "ps2_settings.h"
 #include "ps2_hle.h"
+#include "ps2_iop_bridge.h"
 #include "ps2_statecap.h"
 #include "ps2_capture.h"
 #include "ps2_vk.h"
@@ -190,6 +192,7 @@ void ps2_finish(const char *why) {
     }
     ps2_gfxq_report();
     ps2_sif_hle_report();
+    ps2_iop_emu_report();
     ps2_cdvd_report();
     ps2_mod_report();
     ps2_hook_report();
@@ -425,6 +428,18 @@ static LONG WINAPI ps2_crash_filter(EXCEPTION_POINTERS *ep) {
 }
 #endif
 
+static int hook_mission_render_aspect(ps2_ctx *ctx, void *user) {
+    (void)ctx; (void)user;
+    ps2_aspect_note_combat();
+    return 0;
+}
+
+static void ps2_aspect_hook_init(void) {
+    u32 addr = ac5_addr(0x00160698u, 0x00160670u);
+    if (ps2_fn_known(addr))
+        (void)ps2_hook_before(addr, hook_mission_render_aspect, NULL, 0, "aspect");
+}
+
 int main(int argc, char **argv) {
     ps2_settings_defaults(&ps2_cfg);
     const char *dir = ".";
@@ -630,12 +645,14 @@ int main(int argc, char **argv) {
     ps2_mod_init();
     if (disc && ps2_vfs_open(disc) != 0)
         ps2_log("warning: no disc at '%s'; CDVD requests will fail", disc);
+    ps2_iop_emu_init(disc);
     ps2_mod_start();
     rn_init();
     rn_dump_init();
     rn_vp_init();
     rn_intent_init();
     rn_fixes_init();
+    ps2_aspect_hook_init();
     if (want_selftest) {
         int bad;
         ps2_sif_hle_init();

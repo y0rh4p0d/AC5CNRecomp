@@ -3509,6 +3509,28 @@ static int is_movie_strip(const vk_draw *d) {
         && ((d->frag_flags >> 19) & 1u) != 0u;
 }
 
+static float effective_display_aspect(float aspect_dst) {
+    static float override_a = -1.0f;
+    static int override_ps4 = 0;
+    if (override_a < 0.0f) {
+        const char *e = getenv("PS2_ASPECT");
+        if (e && (strcmp(e, "ps4") == 0 || strcmp(e, "PS4") == 0)) {
+            override_a = 0.0f;
+            override_ps4 = 1;
+            ps2_log("present: display aspect set to PS4 dynamic (16:9 combat & story FMV, 4:3 elsewhere)");
+        } else {
+            override_a = e ? (float)atof(e) : 0.0f;
+            if (override_a > 0.0f)
+                ps2_log("present: display aspect forced to %.4f", override_a);
+        }
+    }
+    if (override_a > 0.0f) return override_a;
+    return ps2_aspect_compute_src(
+        override_ps4 ? PS2_ASPECT_PS4 : ps2_cfg.aspect,
+        ps2_cfg.widescreen, ps2_cfg.aspect_custom,
+        aspect_dst, ps2_aspect_is_combat(), ps2_aspect_is_story_fmv());
+}
+
 static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
     VkViewport vp;
     u32 i;
@@ -3550,15 +3572,18 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
     u32 hdfmv_last_strip = 0;
     u32 hdfmv_vfirst = 0;
     s32 hdfmv_sc[4] = { 0x7FFFFFFF, -0x7FFFFFFF, 0x7FFFFFFF, -0x7FFFFFFF };
-    if (ps2_hdfmv_available()) {
+    {
+        static int movie_strip_hold = 0;
         u32 n_strips = 0;
         float vx0 = 1e9f, vy0 = 1e9f, vx1 = -1e9f, vy1 = -1e9f, vz = 0.0f;
         float vr = 128.0f, vg = 128.0f, vb_c = 128.0f, va = 128.0f;
         int got_col = 0;
+        int want_hdfmv = ps2_hdfmv_available();
         for (i = 0; i < rep_ndraws; i++) {
             const vk_draw *d = &rep_draws[i];
             if (!is_movie_strip(d)) continue;
             n_strips++;
+            if (!want_hdfmv) continue;
             hdfmv_last_strip = i;
             if (d->scissor[0] < hdfmv_sc[0]) hdfmv_sc[0] = d->scissor[0];
             if (d->scissor[1] > hdfmv_sc[1]) hdfmv_sc[1] = d->scissor[1];
@@ -3598,6 +3623,10 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 }
             }
         }
+        if (n_strips >= 16u) movie_strip_hold = 6;
+        else if (movie_strip_hold > 0) movie_strip_hold--;
+        ps2_aspect_note_story_fmv(movie_strip_hold > 0 && ps2_hdfmv_last_movie_is_story());
+        if (want_hdfmv) {
         ps2_hdfmv_frame_tick(n_strips >= 16u);
         if (n_strips >= 16u && (vx1 - vx0) >= 320.0f && (vy1 - vy0) >= 160.0f
             && rep_nverts + 6u <= VK_MAX_VERTS) {
@@ -3646,9 +3675,17 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 ps2_hdfmv_release_frame();
                 if (ok && hdfmv_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                     float bw = vx1 - vx0, bh = vy1 - vy0;
-                    float sc_x = (float)fw / bw, sc_y = (float)fh / bh;
+                    float fb_a = (present_w > 0 && present_h > 0)
+                                 ? ((float)present_w / (float)present_h)
+                                 : (640.0f / 448.0f);
+                    float dst_a = (swap_extent.height > 0)
+                                  ? ((float)swap_extent.width / (float)swap_extent.height)
+                                  : (16.0f / 9.0f);
+                    float disp_a = effective_display_aspect(dst_a);
+                    float phys_bw = bw * (disp_a / fb_a);
+                    float sc_x = (float)fw / phys_bw, sc_y = (float)fh / bh;
                     float sc = sc_x < sc_y ? sc_x : sc_y;
-                    float aw = bw * sc, ah = bh * sc;
+                    float aw = phys_bw * sc, ah = bh * sc;
                     float u0 = ((float)fw - aw) * 0.5f / (float)fw;
                     float v0 = ((float)fh - ah) * 0.5f / (float)fh;
                     float u1 = 1.0f - u0, v1 = 1.0f - v0;
@@ -3668,6 +3705,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                     hdfmv_active = 1;
                 }
             }
+        }
         }
     }
     for (i = 0; i < rep_ndraws; i++) {
@@ -4071,25 +4109,7 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     present_push pp;
     float sw = (float)swap_extent.width, sh = (float)swap_extent.height;
     float aspect_dst = sw / (sh > 0.0f ? sh : 1.0f);
-    float aspect_src = aspect_dst;
-    {   static float override_a = -1.0f;
-        if (override_a < 0.0f) {
-            const char *e = getenv("PS2_ASPECT");
-            override_a = e ? (float)atof(e) : 0.0f;
-            if (override_a > 0.0f)
-                ps2_log("present: display aspect forced to %.4f", override_a);
-        }
-        if (override_a > 0.0f) aspect_src = override_a;
-        else switch (ps2_cfg.aspect) {
-        case PS2_ASPECT_AUTO:
-            aspect_src = ps2_cfg.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
-            break;
-        case PS2_ASPECT_4_3:    aspect_src = 4.0f / 3.0f; break;
-        case PS2_ASPECT_16_9:   aspect_src = 16.0f / 9.0f; break;
-        case PS2_ASPECT_CUSTOM: aspect_src = ps2_cfg.aspect_custom; break;
-        default: break;
-        }
-    }
+    float aspect_src = effective_display_aspect(aspect_dst);
     float scale_x = 1.0f, scale_y = 1.0f;
     int letterboxed;
     ps2_vk_display_aspect = aspect_src;

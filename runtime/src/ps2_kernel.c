@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "ps2_hle.h"
+#include "ps2_iop_bridge.h"
 #include "ps2_statecap.h"
 #include "ps2_modapi.h"
 #include "ps2_settings.h"
@@ -269,12 +270,18 @@ static void release_token(int self) {
     pthread_cond_signal(&threads[next].cv);
 }
 
+static void mark_dormant_locked(ps2_thread *t) {
+    t->status = THS_DORMANT;
+    t->cur_prio = t->init_prio;
+    t->wakeup_count = 0;
+}
+
 static void retire_thread_locked(int self) {
     ps2_thread *t = &threads[self];
     if (t->waiting_sema > 0 && semas[t->waiting_sema].wait_threads > 0)
         semas[t->waiting_sema].wait_threads--;
     t->waiting_sema = 0;
-    t->status = THS_DORMANT;
+    mark_dormant_locked(t);
     t->exited = 1;
     release_token(self);
     pthread_mutex_unlock(&ee_lock);
@@ -308,7 +315,7 @@ static void *thread_trampoline(void *arg) {
     ps2_dispatch(&t->ctx, t->entry);
 
     pthread_mutex_lock(&ee_lock);
-    t->status = THS_DORMANT;
+    mark_dormant_locked(t);
     t->exited = 1;
     release_token(self);
     pthread_mutex_unlock(&ee_lock);
@@ -559,7 +566,7 @@ void ps2_preempt(void) {
 static void sys_exit_thread(int delete_it) {
     int self = self_tid;
     pthread_mutex_lock(&ee_lock);
-    threads[self].status = THS_DORMANT;
+    mark_dormant_locked(&threads[self]);
     threads[self].exited = 1;
     threads[self].waiting_sema = 0;
     if (delete_it) threads[self].used = 0;
@@ -645,6 +652,7 @@ void ps2_kernel_run_intc(ps2_ctx *ctx, int cause) {
         ctx->r[4].ud[0] = (u64)(u32)cause;
         ctx->r[5].ud[0] = intc_h[i].arg;
         ctx->r[6].ud[0] = 0;
+        ctx->r[28].ud[0] = intc_h[i].gp;
         ctx->r[31].ud[0] = 0;
         ctx->in_interrupt = 1;
         ps2_dispatch(ctx, intc_h[i].handler);
@@ -663,6 +671,7 @@ void ps2_kernel_run_dmac(ps2_ctx *ctx, int cause) {
         ctx->r[4].ud[0] = (u64)(u32)cause;
         ctx->r[5].ud[0] = dmac_h[i].arg;
         ctx->r[6].ud[0] = 0;
+        ctx->r[28].ud[0] = dmac_h[i].gp;
         ctx->r[31].ud[0] = 0;
         ctx->in_interrupt = 1;
         ps2_dispatch(ctx, dmac_h[i].handler);
@@ -687,12 +696,12 @@ void ps2_syscall(ps2_ctx *ctx) {
     case 33: {
         int id = (int)A0, result = -1;
         pthread_mutex_lock(&ee_lock);
-        if (id > 0 && id < PS2_MAX_THREADS && threads[id].used &&
-            threads[id].status == THS_DORMANT) {
+        if (id > 0 && id < PS2_MAX_THREADS && id != self_tid &&
+            threads[id].used && threads[id].status == THS_DORMANT) {
             threads[id].used = 0;
             __atomic_store_n(&threads[id].terminate_requested, 1, __ATOMIC_RELAXED);
             pthread_cond_signal(&threads[id].cv);
-            result = 0;
+            result = id;
         }
         pthread_mutex_unlock(&ee_lock);
         RET(result); return;
@@ -706,13 +715,14 @@ void ps2_syscall(ps2_ctx *ctx) {
     case 37: {
         int id = (int)A0, join_host = 0;
         pthread_mutex_lock(&ee_lock);
-        if (id <= 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
+        if (id <= 0 || id >= PS2_MAX_THREADS || id == self_tid ||
+            !threads[id].used || threads[id].status == THS_DORMANT) {
             pthread_mutex_unlock(&ee_lock); RET(-1); return;
         }
         __atomic_store_n(&threads[id].terminate_requested, 1, __ATOMIC_RELAXED);
-        threads[id].status = THS_DORMANT;
+        mark_dormant_locked(&threads[id]);
         pthread_cond_signal(&threads[id].cv);
-        join_host = id != self_tid && threads[id].started;
+        join_host = threads[id].started;
         pthread_mutex_unlock(&ee_lock);
         if (join_host) {
             pthread_join(threads[id].th, NULL);
@@ -721,12 +731,12 @@ void ps2_syscall(ps2_ctx *ctx) {
             pthread_mutex_unlock(&ee_lock);
         }
         check_thread_termination();
-        RET(0); return;
+        RET(id); return;
     }
     case 41: {
         int id = (int)A0 ? (int)A0 : self_tid;
         int old;
-        if (id <= 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
+        if (id < 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
             RET(-1); return;
         }
         pthread_mutex_lock(&ee_lock);
@@ -737,11 +747,17 @@ void ps2_syscall(ps2_ctx *ctx) {
         RET(old); return;
     }
     case 43: sys_rotate_ready_queue(ctx); return;
-    case 45: {
+    case 45: case 46: {
+        int id = (int)A0, res = -1;
         pthread_mutex_lock(&ee_lock);
-        make_ready((int)A0);
+        if (id >= 0 && id < PS2_MAX_THREADS && threads[id].used &&
+            (threads[id].status == THS_WAIT || threads[id].status == THS_WAITSUSPEND)) {
+            make_ready(id);
+            res = id;
+        }
         pthread_mutex_unlock(&ee_lock);
-        RET(0); return;
+        if (key == 45 && res >= 0) offer_token();
+        RET(res); return;
     }
     case 47: RET(self_tid); return;
     case 48: sys_refer_thread_status(ctx); return;
@@ -751,61 +767,70 @@ void ps2_syscall(ps2_ctx *ctx) {
         if (threads[self].wakeup_count > 0) {
             threads[self].wakeup_count--;
             pthread_mutex_unlock(&ee_lock);
-            RET(0);
+            RET(self);
             return;
         }
         block_self_locked(THS_WAIT);
         pthread_mutex_unlock(&ee_lock);
-        RET(0);
+        RET(self);
         return;
     }
     case 51: case 52: {
-        int id = (int)A0;
+        int id = (int)A0, res = -1;
         pthread_mutex_lock(&ee_lock);
-        if (id > 0 && id < PS2_MAX_THREADS && threads[id].used) {
+        if (id >= 0 && id < PS2_MAX_THREADS && threads[id].used &&
+            threads[id].status != THS_DORMANT) {
             if (threads[id].status == THS_WAIT
                 || threads[id].status == THS_WAITSUSPEND) make_ready(id);
             else threads[id].wakeup_count++;
+            res = id;
         }
         pthread_mutex_unlock(&ee_lock);
-        offer_token();
-        RET(id);
+        if (key == 51 && res >= 0) offer_token();
+        RET(res);
         return;
     }
-    case 53: case 54:
+    case 53: case 54: {
+        int id = (int)A0 ? (int)A0 : self_tid;
+        int prev = -1;
         pthread_mutex_lock(&ee_lock);
-        if ((int)A0 > 0 && (int)A0 < PS2_MAX_THREADS)
-            threads[A0].wakeup_count = 0;
-        pthread_mutex_unlock(&ee_lock);
-        RET(0); return;
-    case 55: case 56: {
-        int id = (int)A0;
-        if (id <= 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
-            RET(-1); return;
+        if (id >= 0 && id < PS2_MAX_THREADS && threads[id].used) {
+            prev = threads[id].wakeup_count;
+            threads[id].wakeup_count = 0;
         }
-        pthread_mutex_lock(&ee_lock);
-        if (threads[id].status == THS_WAIT)
-            threads[id].status = THS_WAITSUSPEND;
-        else if (threads[id].status != THS_WAITSUSPEND)
-            threads[id].status = THS_SUSPEND;
         pthread_mutex_unlock(&ee_lock);
-        RET(0); return;
+        RET(prev); return;
+    }
+    case 55: case 56: {
+        int id = (int)A0, res = -1;
+        pthread_mutex_lock(&ee_lock);
+        if (id >= 0 && id < PS2_MAX_THREADS && threads[id].used &&
+            threads[id].status != THS_DORMANT) {
+            if (threads[id].status == THS_WAIT)
+                threads[id].status = THS_WAITSUSPEND;
+            else if (threads[id].status != THS_WAITSUSPEND)
+                threads[id].status = THS_SUSPEND;
+            res = id;
+        }
+        pthread_mutex_unlock(&ee_lock);
+        RET(res); return;
     }
     case 57: case 58: {
-        int id = (int)A0;
-        if (id <= 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
-            RET(-1); return;
-        }
+        int id = (int)A0, res = -1;
         pthread_mutex_lock(&ee_lock);
-        if (threads[id].status == THS_WAITSUSPEND) {
-            threads[id].status = THS_WAIT;
-        } else if (threads[id].status == THS_SUSPEND) {
-            threads[id].status = THS_READY;
-            pthread_cond_signal(&threads[id].cv);
+        if (id >= 0 && id < PS2_MAX_THREADS && threads[id].used) {
+            if (threads[id].status == THS_WAITSUSPEND) {
+                threads[id].status = THS_WAIT;
+                res = id;
+            } else if (threads[id].status == THS_SUSPEND) {
+                threads[id].status = THS_READY;
+                pthread_cond_signal(&threads[id].cv);
+                res = id;
+            }
         }
         pthread_mutex_unlock(&ee_lock);
-        offer_token();
-        RET(0); return;
+        if (key == 57 && res >= 0) offer_token();
+        RET(res); return;
     }
 
     case 64: {
@@ -814,16 +839,20 @@ void ps2_syscall(ps2_ctx *ctx) {
         pthread_mutex_unlock(&ee_lock);
         RET(id); return;
     }
-    case 65:
+    case 65: {
+        int id = (int)A0, res = -1;
         pthread_mutex_lock(&ee_lock);
-        if ((int)A0 > 0 && (int)A0 < PS2_MAX_SEMA) {
-            semas[A0].used = 0;
-            semas[A0].generation++;
-            for (int i = 1; i < PS2_MAX_THREADS; i++)
-                if (threads[i].waiting_sema == (int)A0) make_ready(i);
+        if (id > 0 && id < PS2_MAX_SEMA && semas[id].used) {
+            semas[id].used = 0;
+            semas[id].generation++;
+            for (int i = 0; i < PS2_MAX_THREADS; i++)
+                if (threads[i].waiting_sema == id) make_ready(i);
+            res = id;
         }
         pthread_mutex_unlock(&ee_lock);
-        offer_token(); RET(0); return;
+        if (res >= 0) offer_token();
+        RET(res); return;
+    }
     case 66: sys_signal_sema(ctx); offer_token(); return;
     case 67: sys_signal_sema(ctx); return;
     case 68: sys_wait_sema(ctx); return;
@@ -885,13 +914,32 @@ void ps2_syscall(ps2_ctx *ctx) {
         dmac_mask_rebuild();
         RET(0); return;
     }
-    case 20: case 26: case 92: intc_enabled |= 1u << (A0 & 31); RET(1); return;
-    case 21: case 27: case 93: intc_enabled &= ~(1u << (A0 & 31)); RET(1); return;
-    case 22: case 28: case 94:
+    case 20: case 26: case 92: {
+        u32 bit = 1u << (A0 & 31);
+        int was = (int)((intc_enabled & bit) != 0u);
+        intc_enabled |= bit;
+        RET(!was); return;
+    }
+    case 21: case 27: case 93: {
+        u32 bit = 1u << (A0 & 31);
+        int was = (int)((intc_enabled & bit) != 0u);
+        intc_enabled &= ~bit;
+        RET(was); return;
+    }
+    case 22: case 28: case 94: {
+        u32 bit = 1u << (A0 & 31);
+        int was = (int)((dmac_enabled & bit) != 0u);
         ps2_log("dmac: EnableDmac(ch=%d) at field %llu", (int)A0,
                 (unsigned long long)ps2_kernel_vblank_count());
-        dmac_enabled |= 1u << (A0 & 31); RET(1); return;
-    case 23: case 29: case 95: dmac_enabled &= ~(1u << (A0 & 31)); RET(1); return;
+        dmac_enabled |= bit;
+        RET(!was); return;
+    }
+    case 23: case 29: case 95: {
+        u32 bit = 1u << (A0 & 31);
+        int was = (int)((dmac_enabled & bit) != 0u);
+        dmac_enabled &= ~bit;
+        RET(was); return;
+    }
 
     case 100: case 101: RET(0); return;
     case 62: RET(heap_end); return;
@@ -938,11 +986,26 @@ void ps2_syscall(ps2_ctx *ctx) {
     case 119: {
         u32 sdd = A0;
         int n = (int)A1, i;
+        int iop_emu = ps2_iop_emu_enabled();
         for (i = 0; i < n; i++) {
             u32 e = sdd + (u32)i * 16u;
             u32 src = ps2_r32(e + 0), dst = ps2_r32(e + 4), size = ps2_r32(e + 8);
             if (!size) continue;
-            for (u32 k = 0; k < size; k++) ps2_w8(dst + k, ps2_r8(src + k));
+            if (iop_emu) {
+                u8 *tmp = (u8 *)malloc(size);
+                ps2_iop_emu_on_sif_dma(src, dst, size, 0);
+                if (tmp) {
+                    ps2_get_mem(tmp, src, size);
+                    if (!ps2_iop_emu_write_mem(dst, tmp, size))
+                        ps2_put_mem(dst, tmp, size);
+                    free(tmp);
+                } else {
+                    for (u32 k = 0; k < size; k++) ps2_w8(dst + k, ps2_r8(src + k));
+                }
+                ps2_iop_emu_on_sif_dma(src, dst, size, 1);
+            } else {
+                for (u32 k = 0; k < size; k++) ps2_w8(dst + k, ps2_r8(src + k));
+            }
             sif_dma_bytes += size;
         }
         sif_dma_id++;
@@ -1001,6 +1064,7 @@ static void deliver_vblank(void) {
     intr_ctx.cop0[12] = 0x70000000u;
     ps2_gs_vblank();
     ps2_timers_tick();
+    ps2_iop_emu_tick_ee_cycles(4915200ull);
     ps2_pad_latch();
     ps2_settings_apply_game_patches();
     ps2_modapi_field_tick();

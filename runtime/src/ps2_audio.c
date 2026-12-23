@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "ps2_runtime.h"
+#include "ps2_iop_bridge.h"
 
 void ps2_spu2_mix(s16 *out, u32 n);
 void ps2_spu2_init(void);
@@ -67,6 +68,7 @@ static void SDLCALL audio_cb(void *userdata, SDL_AudioStream *stream,
         frames = want_bytes / (int)(AUDIO_CHANNELS * sizeof(s16));
         if (frames <= 0) break;
         ps2_spu2_mix(buf, (u32)frames);
+        if (ps2_iop_emu_enabled()) ps2_iop_emu_audio_mix(buf, (u32)frames);
         bytes = frames * (int)(AUDIO_CHANNELS * sizeof(s16));
         SDL_PutAudioStreamData(stream, buf, bytes);
         wav_put(buf, bytes);

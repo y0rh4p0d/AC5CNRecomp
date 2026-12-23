@@ -27,7 +27,7 @@ enum { PS2_TEXFILTER_GAME, PS2_TEXFILTER_NEAREST, PS2_TEXFILTER_BILINEAR };
 enum { PS2_SCALE_NEAREST, PS2_SCALE_BILINEAR, PS2_SCALE_SHARP };
 enum { PS2_WIN_WINDOWED, PS2_WIN_BORDERLESS, PS2_WIN_EXCLUSIVE };
 enum { PS2_ASPECT_STRETCH, PS2_ASPECT_AUTO, PS2_ASPECT_4_3, PS2_ASPECT_16_9,
-       PS2_ASPECT_CUSTOM };
+       PS2_ASPECT_CUSTOM, PS2_ASPECT_PS4 };
 enum { PS2_PRESENT_MAILBOX, PS2_PRESENT_FIFO, PS2_PRESENT_IMMEDIATE,
        PS2_PRESENT_FIFO_RELAXED };
 enum { PS2_HUD_STRETCHED, PS2_HUD_CENTERED };
@@ -90,7 +90,14 @@ const char *ps2_action_name(int act);
 const char *ps2_key_name(int scancode);
 const char *ps2_padbind_name(int code);
 
-void ps2_settings_apply_game_patches(void);
+void  ps2_settings_apply_game_patches(void);
+void  ps2_aspect_note_combat(void);
+void  ps2_aspect_note_story_fmv(int active);
+int   ps2_aspect_is_combat(void);
+int   ps2_aspect_is_story_fmv(void);
+int   ps2_aspect_effective_widescreen(void);
+float ps2_aspect_compute_src(int mode, int widescreen, float custom_aspect,
+                             float dst_aspect, int in_combat, int in_story_fmv);
 
 float ps2_pad_axis_value(int raw, int positive);
 void  ps2_pad_stick(float deadzone, float axis_scale, int invert, const float v[4],

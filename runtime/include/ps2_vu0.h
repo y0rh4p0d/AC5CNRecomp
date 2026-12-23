@@ -720,7 +720,7 @@ PS2_INLINE void ps2_vu0_ftoi(ps2_ctx *ctx, int dest, int ft, int fs, int bits) {
     ps2_vf tmp;
     float scale = (float)(1u << bits);
     for (int i = 0; i < 4; i++)
-        tmp.s[i] = ps2_cvt_w_s(vu->vf[fs].f[i] * scale);
+        tmp.s[i] = ps2_cvt_w_s(ps2_ftz(vu->vf[fs].f[i]) * scale);
     for (int i = 0; i < 4; i++) memcpy(&r[i], &tmp.s[i], 4);
     ps2_vu_store(vu, ft, dest, r);
 }
@@ -728,7 +728,7 @@ PS2_INLINE void ps2_vu0_itof(ps2_ctx *ctx, int dest, int ft, int fs, int bits) {
     ps2_vu *vu = &ctx->vu0;
     float r[4];
     float scale = 1.0f / (float)(1u << bits);
-    for (int i = 0; i < 4; i++) r[i] = (float)vu->vf[fs].s[i] * scale;
+    for (int i = 0; i < 4; i++) r[i] = ps2_cvt_s_w(vu->vf[fs].s[i]) * scale;
     ps2_vu_store(vu, ft, dest, r);
 }
 

@@ -373,6 +373,18 @@ void ps2_unknown_target(ps2_ctx *ctx, u32 addr);
 u32  ps2_cfc1(ps2_ctx *ctx, int reg);
 void ps2_ctc1(ps2_ctx *ctx, int reg, u32 val);
 
+#define PS2_FCR31_BASE     0x01000001u
+#define PS2_FCR31_C        0x00800000u
+#define PS2_FCR31_I        0x00020000u
+#define PS2_FCR31_D        0x00010000u
+#define PS2_FCR31_O        0x00008000u
+#define PS2_FCR31_U        0x00004000u
+#define PS2_FCR31_SI       0x00000040u
+#define PS2_FCR31_SD       0x00000020u
+#define PS2_FCR31_SO       0x00000010u
+#define PS2_FCR31_SU       0x00000008u
+#define PS2_FCR31_RW_MASK  0x0083C078u
+
 #define PS2_FMAX_U 0x7F7FFFFFu
 
 PS2_INLINE float ps2_ftz(float v) {
@@ -411,8 +423,9 @@ PS2_INLINE float ps2_fmul(float a, float b) {
 float ps2_fdiv(float a, float b);
 float ps2_fsqrt(float a);
 float ps2_frsqrt(float a, float b);
-PS2_INLINE float ps2_fmax(float a, float b) { return a > b ? a : b; }
-PS2_INLINE float ps2_fmin(float a, float b) { return a < b ? a : b; }
+float ps2_fdiv_ctx(ps2_ctx *ctx, float a, float b);
+float ps2_fsqrt_ctx(ps2_ctx *ctx, float a);
+float ps2_frsqrt_ctx(ps2_ctx *ctx, float a, float b);
 PS2_INLINE float ps2_vu_select(float a, float b, int minimum) {
     u32 x, y;
     memcpy(&x, &a, 4); memcpy(&y, &b, 4);
@@ -420,6 +433,8 @@ PS2_INLINE float ps2_vu_select(float a, float b, int minimum) {
     u32 ky = y ^ ((y & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
     return (minimum ? kx < ky : kx > ky) ? a : b;
 }
+PS2_INLINE float ps2_fmax(float a, float b) { return ps2_vu_select(a, b, 0); }
+PS2_INLINE float ps2_fmin(float a, float b) { return ps2_vu_select(a, b, 1); }
 PS2_INLINE s32 ps2_cvt_w_s(float a) {
     u32 u;
     memcpy(&u, &a, 4);
@@ -428,6 +443,19 @@ PS2_INLINE s32 ps2_cvt_w_s(float a) {
     if (a >= 2147483648.0f) return (s32)0x7FFFFFFF;
     if (a <= -2147483648.0f) return (s32)0x80000000;
     return (s32)a;
+}
+PS2_INLINE float ps2_cvt_s_w(s32 v) {
+    if (v == 0) return 0.0f;
+    u32 sign = (v < 0) ? 0x80000000u : 0u;
+    u32 mag = (v < 0) ? (u32)(-(s64)v) : (u32)v;
+    int msb = 31 - __builtin_clz(mag);
+    u32 exp = (u32)(msb + 127);
+    u32 frac = (msb > 23) ? ((mag >> (msb - 23)) & 0x7FFFFFu)
+                          : ((mag << (23 - msb)) & 0x7FFFFFu);
+    u32 bits = sign | (exp << 23) | frac;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
 }
 
 int  ps2_runtime_init(const char *elf_path, const char *iso_path);

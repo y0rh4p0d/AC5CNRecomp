@@ -480,6 +480,8 @@ class Emitter:
         return "%s = ps2_r32(%s);" % (f_u(i.ft), addr_expr(i.rs, i.simm))
 
     def i_LQC2(self, i):
+        if i.ft == 0:
+            return "{ ps2_reg128 _d; ps2_r128(&_d, %s); }" % addr_expr(i.rs, i.simm)
         return "ps2_r128((ps2_reg128 *)&ctx->vu0.vf[%d], %s);" % (
             i.ft, addr_expr(i.rs, i.simm))
 
@@ -569,7 +571,7 @@ class Emitter:
         return self._f3(i, "ps2_fmul")
 
     def i_DIV_S(self, i):
-        return self._f3(i, "ps2_fdiv")
+        return "%s = ps2_fdiv_ctx(ctx, %s, %s);" % (f_f(i.fd), f_f(i.fs), f_f(i.ft))
 
     def i_MAX_S(self, i):
         return self._f3(i, "ps2_fmax")
@@ -578,10 +580,10 @@ class Emitter:
         return self._f3(i, "ps2_fmin")
 
     def i_SQRT_S(self, i):
-        return "%s = ps2_fsqrt(%s);" % (f_f(i.fd), f_f(i.ft))
+        return "%s = ps2_fsqrt_ctx(ctx, %s);" % (f_f(i.fd), f_f(i.ft))
 
     def i_RSQRT_S(self, i):
-        return "%s = ps2_frsqrt(%s, %s);" % (f_f(i.fd), f_f(i.fs), f_f(i.ft))
+        return "%s = ps2_frsqrt_ctx(ctx, %s, %s);" % (f_f(i.fd), f_f(i.fs), f_f(i.ft))
 
     def i_ABS_S(self, i):
         return "%s = %s & 0x7FFFFFFFu;" % (f_u(i.fd), f_u(i.fs))
@@ -621,7 +623,7 @@ class Emitter:
         return "%s = (u32)ps2_cvt_w_s(%s);" % (f_u(i.fd), f_f(i.fs))
 
     def i_CVT_S_W(self, i):
-        return "%s = (float)(s32)%s;" % (f_f(i.fd), f_u(i.fs))
+        return "%s = ps2_cvt_s_w((s32)%s);" % (f_f(i.fd), f_u(i.fs))
 
     def i_C_F_S(self, i):
         return "%s = 0;" % FCC
@@ -639,6 +641,8 @@ class Emitter:
         return wrq(i.rt, "*(const ps2_reg128 *)&ctx->vu0.vf[%d]" % i.fs)
 
     def i_QMTC2(self, i):
+        if i.fs == 0:
+            return None
         return "*(ps2_reg128 *)&ctx->vu0.vf[%d] = %s;" % (i.fs, rq(i.rt))
 
     def i_CFC2(self, i):
@@ -1061,38 +1065,59 @@ def _install_vu_handlers():
             i.fs, (i.word >> 21) & 3, i.ft, (i.word >> 23) & 3)
 
     def h_iadd(self, i):
+        d = i.fd & 15
+        if d == 0:
+            return None
         return "ctx->vu0.vi[%d] = (u16)(ctx->vu0.vi[%d] + ctx->vu0.vi[%d]);" % (
-            i.fd, i.fs, i.ft)
+            d, i.fs & 15, i.ft & 15)
 
     def h_isub(self, i):
+        d = i.fd & 15
+        if d == 0:
+            return None
         return "ctx->vu0.vi[%d] = (u16)(ctx->vu0.vi[%d] - ctx->vu0.vi[%d]);" % (
-            i.fd, i.fs, i.ft)
+            d, i.fs & 15, i.ft & 15)
 
     def h_iaddi(self, i):
+        t = i.ft & 15
+        if t == 0:
+            return None
         imm = (i.word >> 6) & 0x1F
         if imm & 0x10:
             imm -= 0x20
         return "ctx->vu0.vi[%d] = (u16)(ctx->vu0.vi[%d] + (%d));" % (
-            i.ft, i.fs, imm)
+            t, i.fs & 15, imm)
 
     def h_iand(self, i):
+        d = i.fd & 15
+        if d == 0:
+            return None
         return "ctx->vu0.vi[%d] = ctx->vu0.vi[%d] & ctx->vu0.vi[%d];" % (
-            i.fd, i.fs, i.ft)
+            d, i.fs & 15, i.ft & 15)
 
     def h_ior(self, i):
+        d = i.fd & 15
+        if d == 0:
+            return None
         return "ctx->vu0.vi[%d] = ctx->vu0.vi[%d] | ctx->vu0.vi[%d];" % (
-            i.fd, i.fs, i.ft)
+            d, i.fs & 15, i.ft & 15)
 
     def h_mtir(self, i):
+        t = i.ft & 15
+        if t == 0:
+            return None
         return "ctx->vu0.vi[%d] = (u16)(ctx->vu0.vf[%d].u[%d] & 0xFFFFu);" % (
-            i.ft, i.fs, (i.word >> 21) & 3)
+            t, i.fs, (i.word >> 21) & 3)
 
     def h_mfir(self, i):
         return "ps2_vu0_mfir(ctx, 0x%X, %d, %d);" % (i.dest, i.ft, i.fs)
 
     def h_ilwr(self, i):
+        t = i.ft & 15
+        if t == 0:
+            return None
         return "ctx->vu0.vi[%d] = ps2_vu0_ilwr(ctx, 0x%X, %d);" % (
-            i.ft, i.dest, i.fs)
+            t, i.dest, i.fs)
 
     def h_iswr(self, i):
         return "ps2_vu0_iswr(ctx, 0x%X, %d, %d);" % (i.dest, i.ft, i.fs)

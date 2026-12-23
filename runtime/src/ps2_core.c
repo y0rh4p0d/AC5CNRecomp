@@ -336,19 +336,30 @@ void ps2_unimplemented(ps2_ctx *ctx, u32 pc, u32 insn) {
 
 u32 ps2_cfc1(ps2_ctx *ctx, int reg) {
     if (reg == 0) return 0x00002E00u;
-    return (ctx->fcr31 & ~0x00800000u) | (ctx->fcc ? 0x00800000u : 0u);
+    if (reg != 31) return 0u;
+    return ((ctx->fcr31 & (PS2_FCR31_RW_MASK & ~PS2_FCR31_C)) | PS2_FCR31_BASE)
+         | (ctx->fcc ? PS2_FCR31_C : 0u);
 }
 
 void ps2_ctc1(ps2_ctx *ctx, int reg, u32 val) {
     if (reg == 31) {
-        ctx->fcr31 = val;
-        ctx->fcc = (val >> 23) & 1u;
+        ctx->fcr31 = (val & PS2_FCR31_RW_MASK) | PS2_FCR31_BASE;
+        ctx->fcc = (val & PS2_FCR31_C) ? 1u : 0u;
     }
+}
+
+static void ps2_fcr31_set_id(ps2_ctx *ctx, int invalid, int divzero) {
+    u32 v = ctx->fcr31 & ~(PS2_FCR31_I | PS2_FCR31_D);
+    if (invalid) v |= PS2_FCR31_I | PS2_FCR31_SI;
+    if (divzero) v |= PS2_FCR31_D | PS2_FCR31_SD;
+    ctx->fcr31 = (v & PS2_FCR31_RW_MASK) | PS2_FCR31_BASE;
 }
 
 float ps2_fdiv(float a, float b) {
     u32 ub, ua, r;
     float f;
+    a = ps2_ftz(a);
+    b = ps2_ftz(b);
     memcpy(&ub, &b, 4);
     if ((ub & 0x7FFFFFFFu) == 0) {
         memcpy(&ua, &a, 4);
@@ -356,7 +367,25 @@ float ps2_fdiv(float a, float b) {
         memcpy(&f, &r, 4);
         return f;
     }
-    return ps2_fclamp((double)ps2_ftz(a) / (double)ps2_ftz(b));
+    return ps2_fclamp((double)a / (double)b);
+}
+
+float ps2_fdiv_ctx(ps2_ctx *ctx, float a, float b) {
+    u32 ua, ub;
+    a = ps2_ftz(a);
+    b = ps2_ftz(b);
+    memcpy(&ua, &a, 4);
+    memcpy(&ub, &b, 4);
+    if ((ub & 0x7FFFFFFFu) == 0) {
+        u32 r = ((ua ^ ub) & 0x80000000u) | PS2_FMAX_U;
+        float f;
+        int az = (ua & 0x7FFFFFFFu) == 0;
+        ps2_fcr31_set_id(ctx, az, !az);
+        memcpy(&f, &r, 4);
+        return f;
+    }
+    ps2_fcr31_set_id(ctx, 0, 0);
+    return ps2_fclamp((double)a / (double)b);
 }
 
 float ps2_fsqrt(float a) {
@@ -365,8 +394,20 @@ float ps2_fsqrt(float a) {
     return ps2_fclamp(sqrt((double)v));
 }
 
+float ps2_fsqrt_ctx(ps2_ctx *ctx, float a) {
+    float v = ps2_ftz(a);
+    u32 u;
+    int neg;
+    memcpy(&u, &v, 4);
+    neg = ((u & 0x80000000u) != 0u) && ((u & 0x7FFFFFFFu) != 0u);
+    ps2_fcr31_set_id(ctx, neg, 0);
+    if (v < 0.0f) v = -v;
+    return ps2_fclamp(sqrt((double)v));
+}
+
 float ps2_frsqrt(float a, float b) {
     float v = ps2_ftz(b);
+    a = ps2_ftz(a);
     if (v < 0.0f) v = -v;
     if (v == 0.0f) {
         u32 ua, r;
@@ -376,7 +417,28 @@ float ps2_frsqrt(float a, float b) {
         memcpy(&f, &r, 4);
         return f;
     }
-    return ps2_fclamp((double)ps2_ftz(a) / sqrt((double)v));
+    return ps2_fclamp((double)a / sqrt((double)v));
+}
+
+float ps2_frsqrt_ctx(ps2_ctx *ctx, float a, float b) {
+    float fa = ps2_ftz(a), fb = ps2_ftz(b);
+    u32 ua, ub;
+    int az, bz, bneg;
+    memcpy(&ua, &fa, 4);
+    memcpy(&ub, &fb, 4);
+    az = (ua & 0x7FFFFFFFu) == 0u;
+    bz = (ub & 0x7FFFFFFFu) == 0u;
+    bneg = ((ub & 0x80000000u) != 0u) && !bz;
+    if (bz) {
+        u32 r = (ua & 0x80000000u) | PS2_FMAX_U;
+        float f;
+        ps2_fcr31_set_id(ctx, az, !az);
+        memcpy(&f, &r, 4);
+        return f;
+    }
+    ps2_fcr31_set_id(ctx, bneg, 0);
+    if (fb < 0.0f) fb = -fb;
+    return ps2_fclamp((double)fa / sqrt((double)fb));
 }
 
 void ps2_vu0_div(ps2_ctx *ctx, int fs, int fsf, int ft, int ftf) {

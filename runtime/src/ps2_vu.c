@@ -417,7 +417,7 @@ PS2_INLINE u32 vu_mac4(vu_f4 v, u32 dest) {
     u32 z = vu_rev4[_mm_movemask_ps(_mm_castsi128_ps(
                 _mm_cmpeq_epi32(_mm_and_si128(vi, _mm_set1_epi32((int)VU_ABS)),
                                 _mm_setzero_si128())))];
-    u32 s = vu_rev4[_mm_movemask_ps(v)] & ~z;
+    u32 s = vu_rev4[_mm_movemask_ps(v)];
     return (z & dest) | ((s & dest) << 4);
 }
 
@@ -454,14 +454,14 @@ PS2_INLINE vu_f4 vu_msub4(vu_f4 acc, vu_f4 a, vu_f4 b) {
 PS2_INLINE vu_f4 vu_itof4(const ps2_vf *s, int sh) {
     vu_f4 r; int i;
     float sc = 1.0f / (float)(1u << sh);
-    for (i = 0; i < 4; i++) r.f[i] = (float)s->s[i] * sc;
+    for (i = 0; i < 4; i++) r.f[i] = ps2_cvt_s_w(s->s[i]) * sc;
     return r;
 }
 PS2_INLINE vu_f4 vu_ftoi4(const ps2_vf *s, int sh) {
     vu_f4 r; int i;
     float sc = (float)(1u << sh);
     for (i = 0; i < 4; i++) {
-        s32 v = ps2_cvt_w_s(s->f[i] * sc);
+        s32 v = ps2_cvt_w_s(ps2_ftz(s->f[i]) * sc);
         memcpy(&r.f[i], &v, 4);
     }
     return r;
@@ -483,7 +483,7 @@ PS2_INLINE u32 vu_mac4(vu_f4 v, u32 dest) {
         if (!((dest >> (3 - i)) & 1)) continue;
         memcpy(&u, &v.f[i], 4);
         if ((u & 0x7FFFFFFFu) == 0u) mac |= 1u << bit;
-        else if (u & 0x80000000u)    mac |= 1u << (4u + bit);
+        if (u & 0x80000000u)         mac |= 1u << (4u + bit);
     }
     return mac;
 }
@@ -499,14 +499,32 @@ PS2_INLINE vu_f4 vu_perm_zxy(vu_f4 v) {
 
 #endif
 
+typedef struct {
+    int reg;
+    u32 dest;
+    float val[4];
+} vu_vf_pending;
+
+static __thread vu_vf_pending *vu_lo_defer;
+static __thread int vu_up_wr_reg;
+static __thread u32 vu_up_wr_dest;
+
 PS2_INLINE void vu_wr(ps2_vu *vu, int reg, int dest, vu_f4 v) {
     if (reg == 0) return;
+    vu_up_wr_reg = reg;
+    vu_up_wr_dest = (u32)dest;
     vu_blend(&vu->vf[reg], dest, v);
 }
 
 static void vu_store(ps2_vu *vu, int reg, int dest, const float v[4]) {
     ps2_vf *d;
     if (reg == 0) return;
+    if (vu_lo_defer) {
+        vu_lo_defer->reg = reg;
+        vu_lo_defer->dest = (u32)dest;
+        memcpy(vu_lo_defer->val, v, 16);
+        return;
+    }
     d = &vu->vf[reg];
     if (dest & 8) d->f[0] = v[0];
     if (dest & 4) d->f[1] = v[1];
@@ -607,9 +625,10 @@ static void vu_upper(ps2_vu *vu, u32 ins, u32 fslot) {
         case 0x2C: r = vu_sub4(vu_ld(&vu->vf[fs]), vu_ld(&vu->vf[ft])); goto store_acc;
         case 0x2D: r = vu_msub4(vu_ld(&vu->acc), vu_ld(&vu->vf[fs]), vu_ld(&vu->vf[ft])); goto store_acc;
         case 0x2E:
-            vu_blend(&vu->acc, 0xE,
-                     vu_mul4(vu_perm_yzx(vu_ld(&vu->vf[fs])),
-                             vu_perm_zxy(vu_ld(&vu->vf[ft]))));
+            r = vu_mul4(vu_perm_yzx(vu_ld(&vu->vf[fs])),
+                        vu_perm_zxy(vu_ld(&vu->vf[ft])));
+            vu_set_flags(vu, 0xE, r, fslot);
+            vu_blend(&vu->acc, 0xE, r);
             return;
         case 0x2F:
             return;
@@ -672,7 +691,7 @@ static void vu_upper(ps2_vu *vu, u32 ins, u32 fslot) {
         vu_set_flags(vu, 0xE, r, fslot);
         vu_wr(vu, fd, 0xE, r);
         return;
-    case 0x2F: r = vu_min4(vu_ld(&vu->vf[fs]), vu_ld(&vu->vf[ft])); break;
+    case 0x2F: r = vu_min4(vu_ld(&vu->vf[fs]), vu_ld(&vu->vf[ft])); set_flags = 0; break;
     default:
         return;
     }
@@ -980,7 +999,7 @@ static s64 vu_lower(ps2_vu *vu, u32 ins, u32 pc, u32 cyc) {
             return br;
         }
         case 0x43C:
-            vu->r = ((vu->r << 1) | (((vu->r >> 22) ^ (vu->r >> 21)) & 1u))
+            vu->r = ((vu->r << 1) | (((vu->r >> 22) ^ (vu->r >> 4)) & 1u))
                     & 0x7FFFFFu;
             __attribute__((fallthrough));
         case 0x43D: {
@@ -1419,7 +1438,7 @@ static void vu_run(ps2_vu *vu, u32 start) {
         }
 #if VU_SIMD
         u32 mxcsr = _mm_getcsr();
-        _mm_setcsr(mxcsr | 0x8000u);
+        _mm_setcsr((mxcsr & ~0x6000u) | 0xE040u);
 #endif
     if (verify || !vu1_try_recomp(vu, &pc, &guard, &fslot, limit, diag, &stop))
     while (!stop && guard < limit) {
@@ -1460,6 +1479,9 @@ static void vu_run(ps2_vu *vu, u32 start) {
                 u32 uf = up & 0x3Fu;
                 int up_nop = (uf & 0x3Cu) == 0x3Cu
                              && ((up & 3u) | ((up >> 4) & 0x7Cu)) == 0x2Fu;
+                vu_vf_pending lo_vf = {0, 0, {0, 0, 0, 0}};
+                vu_up_wr_reg = 0;
+                vu_up_wr_dest = 0;
                 if (up & 0x80000000u) {
                     i_next = lo;
                     i_pending = 1;
@@ -1467,10 +1489,25 @@ static void vu_run(ps2_vu *vu, u32 start) {
                     int lo_nop = ((lo >> 25) & 0x7Fu) == 0x40u
                                  && (lo & 0x7FFu) == 0x33Cu
                                  && ((lo >> 21) & 0xFu) == 0u;
-                    if (!lo_nop || PS2_UNLIKELY(diag))
+                    if (!lo_nop || PS2_UNLIKELY(diag)) {
+                        vu_lo_defer = &lo_vf;
                         br = vu_lower(vu, lo, pc, guard);
+                        vu_lo_defer = NULL;
+                    }
                 }
                 if (!up_nop) vu_upper(vu, up & 0x7FFFFFFFu, fslot);
+                if (lo_vf.reg) {
+                    u32 d = (lo_vf.reg == vu_up_wr_reg)
+                            ? (lo_vf.dest & ~vu_up_wr_dest)
+                            : lo_vf.dest;
+                    if (d) {
+                        ps2_vf *dst = &vu->vf[lo_vf.reg];
+                        if (d & 8u) dst->f[0] = lo_vf.val[0];
+                        if (d & 4u) dst->f[1] = lo_vf.val[1];
+                        if (d & 2u) dst->f[2] = lo_vf.val[2];
+                        if (d & 1u) dst->f[3] = lo_vf.val[3];
+                    }
+                }
             }
             if (i_pending) { memcpy(&vu->i, &i_next, 4); i_pending = 0; }
             if (ebit) { if (--ebit == 0) stop = 1; }
@@ -1906,16 +1943,8 @@ static void vif_exec_code(ps2_vif *v, u32 code) {
     case 0x31: v->wait = 4; break;
     case 0x4A: {
         u32 insns = num ? num : 256u;
-        u32 base = (imm & 0xFFFFu) * 8u;
-        if (base + insns * 8u > vu->micro_size) {
-            vif_bad_cmd++;
-            if (!v->err_stall) vif_stalls++;
-            v->err_stall = 1;
-            vif_desync_report("MPG outside micro memory",
-                              v->is_vif1 ? 1 : 0, code);
-            break;
-        }
-        v->mpg_addr = base;
+        u32 mask = vu->micro_size - 1u;
+        v->mpg_addr = ((imm & 0xFFFFu) * 8u) & mask;
         v->wait = insns * 2u;
         break;
     }
@@ -1981,6 +2010,28 @@ static void vif_word(ps2_vif *v, u32 w) {
     if (v->cmd >= 0x60) {
         vu_stat_unpack++;
         vif_unpack_word(v, v->is_vif1 ? &vu1 : &ps2_cpu.vu0, w);
+        return;
+    }
+    if (v->cmd == 0x4Au) {
+        v->acc[v->accn++] = w;
+        if (v->accn == 2u) {
+            ps2_vu *vu = v->is_vif1 ? &vu1 : &ps2_cpu.vu0;
+            u32 mask = vu->micro_size - 1u;
+            u32 off = v->mpg_addr & mask;
+            vu_stat_mpg++;
+            if (memcmp(vu->micro + off, v->acc, 8) != 0) {
+                memcpy(vu->micro + off, v->acc, 8);
+                vu_prog_dirty = 1;
+                rn_vp_dirty = 1;
+            }
+            if (v->is_vif1) {
+                vu_mpg_at[(off >> 10) & 63u]++;
+                if (off < vu_mpg_lo) vu_mpg_lo = off;
+                if (off + 8u > vu_mpg_hi) vu_mpg_hi = off + 8u;
+            }
+            v->mpg_addr = (off + 8u) & mask;
+            v->accn = 0;
+        }
         return;
     }
     v->acc[v->accn++] = w;

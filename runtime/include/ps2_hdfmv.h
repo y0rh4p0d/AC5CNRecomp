@@ -3,6 +3,10 @@
 
 #include "ps2_runtime.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Register HD MP4 movie replacements from a mod's movies/ directory.
    Matches known Ace Combat 5 JP/CN movie names (op_j.mp4, v00_j.mp4,
    v18_j.mp4, r06..v17.mp4, b01..b27b.mp4) and optional movies.txt.
@@ -41,5 +45,9 @@ void ps2_hdfmv_release_frame(void);
 
 /* Shutdown background decoder and log summary. */
 void ps2_hdfmv_shutdown(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

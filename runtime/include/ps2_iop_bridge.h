@@ -7,8 +7,12 @@
 extern "C" {
 #endif
 
+/* PS2_IOP_EMU modes:
+ *   0 = off (pure AC5 native HLE)
+ *   1 = hybrid (ps2xIOP for generic/custom IRXs; AC5 native HLE & separate heap for audio/file/cdvd/mc)
+ *   2 = full-accuracy ps2xIOP (runs real NUSOUND/NUSNDSTR/NUFILE/LIBSD/SPU2 IRXs on R3000A with native 2MB IOP heap; only MCSERV/PADMAN remain host-owned) */
 int  ps2_iop_emu_enabled(void);
-void ps2_iop_emu_set_enabled(int on);
+void ps2_iop_emu_set_enabled(int mode);
 
 void ps2_iop_emu_init(const char *disc_path);
 void ps2_iop_emu_reset(void);

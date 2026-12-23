@@ -1,4 +1,5 @@
 #include "ps2_iop_bridge.h"
+#include "ps2_hdfmv.h"
 #include "ps2_vfs.h"
 
 #include "ps2x/iop/iop_host.h"
@@ -20,6 +21,7 @@ namespace
 {
     constexpr uint32_t kSifRpcmNowait = 0x01u;
     constexpr size_t kAudioRingFrames = 16384u;
+    constexpr size_t kAudioPrebufferFrames = 1536u; /* ~32ms jitter cushion between 60Hz VBlank and SDL callback */
 
     struct OpenHostFile
     {
@@ -80,6 +82,7 @@ namespace
             m_audioRead = 0;
             m_audioWrite = 0;
             m_audioCount = 0;
+            m_audioPrimed = false;
         }
 
         void setActiveGuestContext(ps2_ctx *ctx) { m_activeCtx = ctx; }
@@ -89,6 +92,17 @@ namespace
             if (!out || frames == 0u)
                 return 0u;
             std::lock_guard<std::mutex> lock(m_audioMutex);
+            if (!m_audioPrimed)
+            {
+                if (m_audioCount < kAudioPrebufferFrames)
+                    return 0u;
+                m_audioPrimed = true;
+            }
+            if (m_audioCount == 0u)
+            {
+                m_audioPrimed = false;
+                return 0u;
+            }
             const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(frames, m_audioCount));
             for (uint32_t i = 0; i < avail; ++i)
             {
@@ -251,6 +265,7 @@ namespace
                 const ps2_disc_file *vf = ps2_vfs_find(clean.c_str());
                 if (vf)
                 {
+                    ps2_hdfmv_on_cd_read(vf->lsn, 1u);
                     const uint64_t id = m_nextFileHandle++;
                     m_files.emplace(id, OpenHostFile{vf, nullptr, vf->size});
                     return id;
@@ -377,6 +392,7 @@ namespace
         size_t m_audioRead = 0u;
         size_t m_audioWrite = 0u;
         size_t m_audioCount = 0u;
+        bool m_audioPrimed = false;
     };
 
     std::recursive_mutex g_iopMutex;
@@ -410,34 +426,35 @@ namespace
         return false;
     }
 
-    /* Services that AC5's native runtime owns (PS2/PCSX2 memory card engine,
-     * host CDVD with HD-FMV/PS4-aspect LBA tracking, host SPU2/nustream audio,
-     * nufile, and pad). Yielding these SIDs lets AC5 HLE handle them even when
-     * PS2_IOP_EMU=1 so ps2xIOP never hijacks or competes with AC5 audio/saves. */
-    bool isHostOwnedRpcSid(uint32_t sid)
+    /* In mode 1 (hybrid), AC5 native HLE owns audio, file, CDVD, memcard, and pad.
+     * In mode 2 (full-accuracy ps2xIOP), ONLY memcard (MCSERV -> saves/card0.ps2)
+     * and pad (PADMAN -> host SDL input) stay host-owned; NUSOUND, NUSNDSTR,
+     * NUFILE, LIBSD, and CDVD all run inside ps2xIOP's R3000A + SPU2 emulator. */
+    bool isHostOwnedRpcSid(uint32_t sid, int mode)
     {
         switch (sid)
         {
-        case 0x000695DDu: /* NUSOUND -> AC5 native nusound_rpc / ps2_nustream */
-        case 0x046D046Du: /* LGDEV */
-        case 0x4E554649u: /* NUFILE -> AC5 native nufile_rpc */
         case 0x80000100u: /* PADMAN */
         case 0x80000101u:
         case 0x8000010Fu:
         case 0x8000011Fu:
-        case 0x80000210u: /* DEV */
         case 0x80000400u: /* MCSERV -> AC5 native ps2_memcard_rpc */
         case 0x80000480u: /* MCSERV DEV9 */
-        case 0x80000592u: /* CDVD -> AC5 native ps2_hle_cdvd */
+            return true;
+        case 0x000695DDu: /* NUSOUND -> AC5 native nusound_rpc (mode 1 only) */
+        case 0x046D046Du: /* LGDEV */
+        case 0x4E554649u: /* NUFILE -> AC5 native nufile_rpc (mode 1 only) */
+        case 0x80000210u: /* DEV */
+        case 0x80000592u: /* CDVD -> AC5 native ps2_hle_cdvd (mode 1 only) */
         case 0x80000593u:
         case 0x80000595u:
         case 0x80000597u:
         case 0x8000059Au:
         case 0x8000059Cu:
-        case 0x80000701u: /* LIBSD / SDRDRV -> host audio / SPU2 */
+        case 0x80000701u: /* LIBSD / SDRDRV (mode 1 only) */
         case 0x80000704u:
-        case 0x81000201u: /* NUSNDSTR -> AC5 native nusndstr_rpc / ps2_spu2 */
-            return true;
+        case 0x81000201u: /* NUSNDSTR -> AC5 native nusndstr_rpc (mode 1 only) */
+            return mode < 2;
         default:
             return false;
         }
@@ -468,21 +485,30 @@ namespace
         return out;
     }
 
-    bool isHostOwnedModuleKey(std::string_view raw)
+    bool isHostOwnedModuleKey(std::string_view raw, int mode)
     {
         const std::string key = normalizeModuleKey(raw);
         if (key.empty())
             return false;
-        static constexpr std::string_view kOwned[] = {
+        static constexpr std::string_view kAlwaysOwned[] = {
             "mcman", "xmcman", "mcserv", "xmcserv",
             "padman", "xpadman", "sio2man", "xsio2man",
+        };
+        for (std::string_view owned : kAlwaysOwned)
+        {
+            if (key == owned || key.find(owned) != std::string::npos)
+                return true;
+        }
+        if (mode >= 2)
+            return false;
+        static constexpr std::string_view kHybridOwned[] = {
             "cdvdman", "cdvdfsv", "cdvdstm",
             "libsd", "sdrdrv",
             "nusound", "nusndstr", "nufile",
             "nu_sound", "nu_sndstr", "nu_file",
             "lgdev",
         };
-        for (std::string_view owned : kOwned)
+        for (std::string_view owned : kHybridOwned)
         {
             if (key == owned || key.find(owned) != std::string::npos)
                 return true;
@@ -542,15 +568,20 @@ int ps2_iop_emu_enabled(void)
     if (v < 0)
     {
         const char *e = std::getenv("PS2_IOP_EMU");
-        v = (e && *e && *e != '0') ? 1 : 0;
+        if (!e || !*e || *e == '0')
+            v = 0;
+        else if (std::strcmp(e, "2") == 0 || std::strcmp(e, "full") == 0 || std::strcmp(e, "FULL") == 0)
+            v = 2;
+        else
+            v = 1;
         g_enabled.store(v, std::memory_order_release);
     }
     return v;
 }
 
-void ps2_iop_emu_set_enabled(int on)
+void ps2_iop_emu_set_enabled(int mode)
 {
-    g_enabled.store(on ? 1 : 0, std::memory_order_release);
+    g_enabled.store(mode <= 0 ? 0 : (mode >= 2 ? 2 : 1), std::memory_order_release);
 }
 
 void ps2_iop_emu_init(const char *disc_path)
@@ -558,7 +589,8 @@ void ps2_iop_emu_init(const char *disc_path)
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled())
+        const int mode = ps2_iop_emu_enabled();
+        if (!mode)
             return;
         ensureInitializedLocked();
         g_host->setDiscPath(disc_path);
@@ -566,7 +598,10 @@ void ps2_iop_emu_init(const char *disc_path)
         g_iop->reset();
         g_rpcHandled = 0u;
         g_modLoaded = 0u;
-        ps2_log("iop-emu: ps2xIOP subsystem active (PS2_IOP_EMU=1; HLE fallback remains armed)");
+        if (mode >= 2)
+            ps2_log("iop-emu: ps2xIOP FULL-ACCURACY mode active (PS2_IOP_EMU=2; real R3000A audio/SPU2 + native 2MB IOP allocator; host MCSERV/PADMAN)");
+        else
+            ps2_log("iop-emu: ps2xIOP HYBRID mode active (PS2_IOP_EMU=1; separate AC5 HLE allocator for audio/file/cdvd/mc)");
     }
     catch (const std::exception &e)
     {
@@ -628,9 +663,10 @@ int ps2_iop_emu_load_module(const char *path, const void *args, u32 arg_size,
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled() || !path)
+        const int mode = ps2_iop_emu_enabled();
+        if (!mode || !path)
             return 0;
-        if (isHostOwnedModuleKey(path))
+        if (isHostOwnedModuleKey(path, mode))
             return 0;
         ensureInitializedLocked();
         const auto res = g_iop->loadModule(path, args, arg_size);
@@ -659,11 +695,12 @@ int ps2_iop_emu_load_module_buf(u32 guest_addr, const void *args, u32 arg_size,
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled())
+        const int mode = ps2_iop_emu_enabled();
+        if (!mode)
             return 0;
         ensureInitializedLocked();
         const std::string modName = readIrxIopmodName(guest_addr);
-        if (!modName.empty() && isHostOwnedModuleKey(modName))
+        if (!modName.empty() && isHostOwnedModuleKey(modName, mode))
         {
             ps2_log("iop-emu: yielding host-owned IRX buffer '%s' @%08X to AC5 native HLE",
                     modName.c_str(), guest_addr);
@@ -729,7 +766,8 @@ int ps2_iop_emu_can_bind_rpc(u32 sid)
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled() || !g_iop || isHostOwnedRpcSid(sid))
+        const int mode = ps2_iop_emu_enabled();
+        if (!mode || !g_iop || isHostOwnedRpcSid(sid, mode))
             return 0;
         return g_iop->canBindRpc(sid) ? 1 : 0;
     }
@@ -746,7 +784,8 @@ int ps2_iop_emu_call_rpc(ps2_ctx *ctx, u32 cd, u32 sid, u32 fno, u32 mode,
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled() || !g_iop || isHostOwnedRpcSid(sid))
+        const int emuMode = ps2_iop_emu_enabled();
+        if (!emuMode || !g_iop || isHostOwnedRpcSid(sid, emuMode))
             return 0;
         if (!g_iop->canBindRpc(sid))
             return 0;
@@ -842,11 +881,15 @@ u32 ps2_iop_emu_alloc(u32 size, u32 align)
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled())
+        const int mode = ps2_iop_emu_enabled();
+        /* Mode 1 (hybrid): AC5 native HLE uses its own iop_heap[] (0x1C040000+)
+         * completely separate from ps2xIOP's internal 2MB module heap.
+         * Mode 2 (full-accuracy): return ps2xIOP's raw 2MB IOP physical address
+         * (0x00010000..0x001FFFFF) so real R3000A audio/file IRXs can DMA directly. */
+        if (mode < 2)
             return 0u;
         ensureInitializedLocked();
-        const uint32_t phys = g_iop->allocateMemory(size, align ? align : 16u);
-        return phys ? (PS2_IOP_RAM_BASE + phys) : 0u;
+        return g_iop->allocateMemory(size, align ? align : 16u);
     }
     catch (...)
     {
@@ -859,7 +902,7 @@ int ps2_iop_emu_free(u32 addr)
     try
     {
         std::lock_guard<std::recursive_mutex> lock(g_iopMutex);
-        if (!ps2_iop_emu_enabled() || !g_iop)
+        if (ps2_iop_emu_enabled() < 2 || !g_iop)
             return -1;
         uint32_t phys = 0u;
         if (!isIopAddress(addr, phys))

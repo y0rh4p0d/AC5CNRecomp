@@ -51,6 +51,7 @@ void ps2_settings_apply_game_patches(void) {}
 void ps2_modapi_field_tick(void) {}
 void ps2_pad_latch(void) {}
 void ps2_ipu_report(void) {}
+void ps2_hdfmv_on_cd_read(u32 lsn, u32 sectors) { (void)lsn; (void)sectors; }
 void ps2_speed_sample(u64 a, u64 b) { (void)a; (void)b; }
 void ps2_sif_set_reg(u32 reg, u32 val) { (void)reg; (void)val; }
 u32  ps2_sif_get_reg(u32 reg) { (void)reg; return 0; }
@@ -214,12 +215,26 @@ int main(void) {
     CHECK(ps2_r32(ee_dst) == 0x13572468u,
           "R3000A IRX wrote 0x13572468 to IOP RAM and sceSifGetOtherData read it back");
 
-    /* 4) Alloc IOP heap + SifSetDma EE -> IOP RAM round-trip (mirrored to ps2_iop_ram) */
+    /* 4) Separate allocator test:
+     *    - Mode 1 (hybrid): EE SifAllocIopHeap uses AC5 native iop_heap (0x1C040000+)
+     *      separate from ps2xIOP's internal 2MB module heap (no contention).
+     *    - Mode 2 (full-accuracy): EE SifAllocIopHeap uses ps2xIOP's raw 2MB IOP
+     *      physical allocator (< PS2_IOP_RAM_SIZE) so real R3000A audio IRXs can DMA. */
+    ctx.r[4].ud[0] = 256u;
+    hle_sceSifAllocIopHeap(&ctx);
+    u32 hle_buf = ctx.r[2].uw[0];
+    CHECK(hle_buf >= PS2_IOP_RAM_BASE && hle_buf < PS2_IOP_RAM_BASE + PS2_IOP_RAM_SIZE,
+          "Mode 1 hybrid SifAllocIopHeap uses AC5 native iop_heap (0x1C040000+)");
+    ctx.r[4].ud[0] = hle_buf;
+    hle_sceSifFreeIopHeap(&ctx);
+    CHECK(ctx.r[2].sw[0] == 0, "Mode 1 SifFreeIopHeap frees from AC5 native iop_heap");
+
+    ps2_iop_emu_set_enabled(2);
     ctx.r[4].ud[0] = 256u;
     hle_sceSifAllocIopHeap(&ctx);
     u32 iop_buf = ctx.r[2].uw[0];
-    CHECK(iop_buf >= PS2_IOP_RAM_BASE && iop_buf < PS2_IOP_RAM_BASE + PS2_IOP_RAM_SIZE,
-          "hle_sceSifAllocIopHeap returns PS2_IOP_RAM_BASE-mapped IOP address");
+    CHECK(iop_buf != 0u && iop_buf < PS2_IOP_RAM_SIZE,
+          "Mode 2 full-accuracy SifAllocIopHeap returns raw 2MB IOP physical address");
 
     u32 ee_src = 0x00010600u;
     u32 sdd = 0x00010700u;
@@ -233,13 +248,12 @@ int main(void) {
     ps2_syscall(&ctx);
     u32 readback = 0;
     CHECK(ps2_iop_emu_read_mem(iop_buf, &readback, 4) && readback == 0xDEADBEEFu,
-          "SifSetDma transfers EE RAM into ps2xIOP RAM");
-    CHECK(ps2_r32(iop_buf) == 0xDEADBEEFu,
-          "SifSetDma mirrors IOP writes into AC5 ps2_iop_ram for native HLE (SPU2)");
+          "Mode 2 SifSetDma transfers EE RAM into ps2xIOP 2MB RAM");
 
     ctx.r[4].ud[0] = iop_buf;
     hle_sceSifFreeIopHeap(&ctx);
-    CHECK(ctx.r[2].sw[0] == 0, "hle_sceSifFreeIopHeap succeeds");
+    CHECK(ctx.r[2].sw[0] == 0, "Mode 2 SifFreeIopHeap succeeds");
+    ps2_iop_emu_set_enabled(1);
 
     /* 5) Generic ps2xIOP service (dbcman) activation + RPC routing */
     u32 path_buf = 0x00010800u;

@@ -1073,7 +1073,9 @@ static void deliver_vblank(void) {
     intr_ctx.cop0[12] = 0x70000000u;
     ps2_gs_vblank();
     ps2_timers_tick();
-    ps2_iop_emu_tick_ee_cycles(4915200ull);
+    /* Exact NTSC field duration: 294,912,000 * 1001 / 60000 = 4,920,115.2 EE cycles
+       (615,014.4 IOP cycles -> exact 48,000.0 Hz SPU2 sample rate at 59.94 Hz). */
+    ps2_iop_emu_tick_ee_cycles(4920115ull);
     ps2_pad_latch();
     ps2_settings_apply_game_patches();
     ps2_modapi_field_tick();

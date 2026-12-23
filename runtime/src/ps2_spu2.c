@@ -97,9 +97,12 @@ void ps2_spu2_write(u32 dst, u32 iop_src, u32 size) {
     if (!ps2_spu2_ram) ps2_spu2_init();
     if (dst >= SPU2_RAM_SIZE) return;
     if (size > SPU2_RAM_SIZE - dst) size = SPU2_RAM_SIZE - dst;
-    if (iop_src < PS2_IOP_RAM_BASE) return;
-    off = iop_src - PS2_IOP_RAM_BASE;
-    if (off >= PS2_IOP_RAM_SIZE) return;
+    if (iop_src >= PS2_IOP_RAM_BASE && iop_src < PS2_IOP_RAM_BASE + PS2_IOP_RAM_SIZE)
+        off = iop_src - PS2_IOP_RAM_BASE;
+    else if (iop_src < PS2_IOP_RAM_SIZE)
+        off = iop_src;
+    else
+        return;
     if (size > PS2_IOP_RAM_SIZE - off) size = PS2_IOP_RAM_SIZE - off;
     memcpy(ps2_spu2_ram + dst, ps2_iop_ram + off, size);
     spu2_deposited += size;

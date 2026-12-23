@@ -276,7 +276,7 @@ void hle_sceSifFreeIopHeap(ps2_ctx *ctx) {
     HRET(iop_free(ps2_arg(ctx, 0)));
 }
 void hle_sceSifAllocSysMemory(ps2_ctx *ctx) {
-    if (ps2_iop_emu_enabled() && ps2_arg(ctx, 0) == 0u) {
+    if (ps2_iop_emu_enabled() >= 2 && ps2_arg(ctx, 0) <= 1u) {
         u32 a = ps2_iop_emu_alloc(ps2_arg(ctx, 1), 16u);
         if (a) { HRET(a); return; }
     }

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,14 +22,41 @@ namespace
 {
     constexpr uint32_t kSifRpcmNowait = 0x01u;
     constexpr size_t kAudioRingFrames = 16384u;
-    constexpr size_t kAudioPrebufferFrames = 1536u; /* ~32ms jitter cushion between 60Hz VBlank and SDL callback */
+    constexpr size_t kAudioPrebufferFrames = 1024u; /* ~21ms initial jitter cushion */
+    constexpr size_t kAudioHighWaterFrames = 4096u; /* ~85ms max backlog before trimming */
+    constexpr size_t kAudioTrimTargetFrames = 2048u;
 
     struct OpenHostFile
     {
         const ps2_disc_file *vfsFile = nullptr;
         FILE *fp = nullptr;
         uint64_t size = 0;
+        bool isDiscImage = false;
     };
+
+    bool seekFile64(FILE *fp, uint64_t offset)
+    {
+#ifdef _WIN32
+        return _fseeki64(fp, static_cast<__int64>(offset), SEEK_SET) == 0;
+#else
+        return fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+    }
+
+    int64_t fileSize64(FILE *fp)
+    {
+#ifdef _WIN32
+        if (_fseeki64(fp, 0, SEEK_END) != 0) return -1;
+        const int64_t sz = static_cast<int64_t>(_ftelli64(fp));
+        _fseeki64(fp, 0, SEEK_SET);
+        return sz;
+#else
+        if (fseeko(fp, 0, SEEK_END) != 0) return -1;
+        const int64_t sz = static_cast<int64_t>(ftello(fp));
+        fseeko(fp, 0, SEEK_SET);
+        return sz;
+#endif
+    }
 
     std::string stripCdPrefix(std::string_view path)
     {
@@ -65,6 +93,12 @@ namespace
         void setDiscPath(const char *discPath)
         {
             m_discPath = discPath ? discPath : "";
+            m_discIsDir = false;
+            if (!m_discPath.empty())
+            {
+                std::error_code ec;
+                m_discIsDir = std::filesystem::is_directory(m_discPath, ec) && !ec;
+            }
         }
 
         void resetHostState()
@@ -83,6 +117,9 @@ namespace
             m_audioWrite = 0;
             m_audioCount = 0;
             m_audioPrimed = false;
+            m_audioEmptyRuns = 0;
+            m_lastSampleL = 0;
+            m_lastSampleR = 0;
         }
 
         void setActiveGuestContext(ps2_ctx *ctx) { m_activeCtx = ctx; }
@@ -97,18 +134,39 @@ namespace
                 if (m_audioCount < kAudioPrebufferFrames)
                     return 0u;
                 m_audioPrimed = true;
+                m_audioEmptyRuns = 0;
             }
             if (m_audioCount == 0u)
             {
-                m_audioPrimed = false;
+                if (++m_audioEmptyRuns >= 8u)
+                    m_audioPrimed = false;
+                /* Smoothly decay last sample to avoid audible click on a brief underrun. */
+                for (uint32_t i = 0; i < frames && (m_lastSampleL || m_lastSampleR); ++i)
+                {
+                    m_lastSampleL = static_cast<int16_t>((m_lastSampleL * 15) / 16);
+                    m_lastSampleR = static_cast<int16_t>((m_lastSampleR * 15) / 16);
+                    const int32_t l = static_cast<int32_t>(out[i * 2u + 0u]) + m_lastSampleL;
+                    const int32_t r = static_cast<int32_t>(out[i * 2u + 1u]) + m_lastSampleR;
+                    out[i * 2u + 0u] = static_cast<int16_t>(std::clamp<int32_t>(l, -32768, 32767));
+                    out[i * 2u + 1u] = static_cast<int16_t>(std::clamp<int32_t>(r, -32768, 32767));
+                }
                 return 0u;
+            }
+            m_audioEmptyRuns = 0;
+            if (m_audioCount > kAudioHighWaterFrames)
+            {
+                const size_t drop = m_audioCount - kAudioTrimTargetFrames;
+                m_audioRead = (m_audioRead + drop) % kAudioRingFrames;
+                m_audioCount -= drop;
             }
             const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(frames, m_audioCount));
             for (uint32_t i = 0; i < avail; ++i)
             {
                 const size_t idx = (m_audioRead + i) % kAudioRingFrames;
-                const int32_t l = static_cast<int32_t>(out[i * 2u + 0u]) + m_audioRing[idx * 2u + 0u];
-                const int32_t r = static_cast<int32_t>(out[i * 2u + 1u]) + m_audioRing[idx * 2u + 1u];
+                m_lastSampleL = m_audioRing[idx * 2u + 0u];
+                m_lastSampleR = m_audioRing[idx * 2u + 1u];
+                const int32_t l = static_cast<int32_t>(out[i * 2u + 0u]) + m_lastSampleL;
+                const int32_t r = static_cast<int32_t>(out[i * 2u + 1u]) + m_lastSampleR;
                 out[i * 2u + 0u] = static_cast<int16_t>(std::clamp<int32_t>(l, -32768, 32767));
                 out[i * 2u + 1u] = static_cast<int16_t>(std::clamp<int32_t>(r, -32768, 32767));
             }
@@ -246,8 +304,9 @@ namespace
 
         std::string hostPath(ps2x::iop::HostPathKind kind) const override
         {
-            if (kind == ps2x::iop::HostPathKind::CdImage ||
-                kind == ps2x::iop::HostPathKind::CdRoot)
+            if (kind == ps2x::iop::HostPathKind::CdImage && !m_discIsDir)
+                return m_discPath;
+            if (kind == ps2x::iop::HostPathKind::CdRoot && m_discIsDir)
                 return m_discPath;
             return {};
         }
@@ -260,31 +319,33 @@ namespace
         uint64_t openHostFile(std::string_view path) override
         {
             const std::string clean = stripCdPrefix(path);
-            if (ps2_vfs_ready())
+            const bool isDiscImg = (!m_discPath.empty() && !m_discIsDir &&
+                                    (path == m_discPath || clean == m_discPath));
+            if (!isDiscImg && ps2_vfs_ready())
             {
                 const ps2_disc_file *vf = ps2_vfs_find(clean.c_str());
                 if (vf)
                 {
                     ps2_hdfmv_on_cd_read(vf->lsn, 1u);
                     const uint64_t id = m_nextFileHandle++;
-                    m_files.emplace(id, OpenHostFile{vf, nullptr, vf->size});
+                    m_files.emplace(id, OpenHostFile{vf, nullptr, vf->size, false});
                     return id;
                 }
             }
 
             FILE *fp = std::fopen(clean.c_str(), "rb");
+            if (!fp && clean != path)
+                fp = std::fopen(std::string(path).c_str(), "rb");
             if (!fp)
                 return 0u;
-            std::fseek(fp, 0, SEEK_END);
-            const long sz = std::ftell(fp);
-            std::fseek(fp, 0, SEEK_SET);
+            const int64_t sz = fileSize64(fp);
             if (sz < 0)
             {
                 std::fclose(fp);
                 return 0u;
             }
             const uint64_t id = m_nextFileHandle++;
-            m_files.emplace(id, OpenHostFile{nullptr, fp, static_cast<uint64_t>(sz)});
+            m_files.emplace(id, OpenHostFile{nullptr, fp, static_cast<uint64_t>(sz), isDiscImg});
             return id;
         }
 
@@ -320,9 +381,12 @@ namespace
             }
             if (!it->second.fp)
                 return false;
-            if (std::fseek(it->second.fp, static_cast<long>(offset), SEEK_SET) != 0)
+            if (!seekFile64(it->second.fp, offset))
                 return false;
             bytesRead = std::fread(destination, 1, want, it->second.fp);
+            if (it->second.isDiscImage && bytesRead >= 2048u)
+                ps2_hdfmv_on_cd_read(static_cast<u32>(offset / 2048u),
+                                     static_cast<u32>(bytesRead / 2048u));
             return true;
         }
 
@@ -382,6 +446,7 @@ namespace
 
     private:
         std::string m_discPath;
+        bool m_discIsDir = false;
         std::unordered_map<uint64_t, OpenHostFile> m_files;
         uint64_t m_nextFileHandle = 1u;
         uint32_t m_nextIopHandle = 0x100u;
@@ -393,6 +458,9 @@ namespace
         size_t m_audioWrite = 0u;
         size_t m_audioCount = 0u;
         bool m_audioPrimed = false;
+        uint32_t m_audioEmptyRuns = 0u;
+        int16_t m_lastSampleL = 0;
+        int16_t m_lastSampleR = 0;
     };
 
     std::recursive_mutex g_iopMutex;
